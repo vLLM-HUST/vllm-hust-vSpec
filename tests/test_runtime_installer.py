@@ -63,5 +63,7 @@ def test_prebuilt_backend_wheel_skips_cpu_rebuild(tmp_path: Path) -> None:
     assert [name for name, _ in bootstrap_steps(args, tmp_path / "site")] == ["plugin"]
     args.prebuilt_backend_wheel = None
     assert [name for name, _ in bootstrap_steps(args, tmp_path / "site")] == [
-        "plugin", "backend-source", "backend-wheel",
+        "plugin",
+        "backend-source",
+        "backend-wheel",
     ]

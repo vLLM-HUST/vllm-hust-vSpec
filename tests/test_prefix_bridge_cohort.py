@@ -21,7 +21,9 @@ def test_prefix_bridge_arms_only_uniform_old_width():
         spec_token_ids=[1] * 8,
     )
     scheduler = SimpleNamespace(
-        running=[request], waiting=[], skipped_waiting=[],
+        running=[request],
+        waiting=[],
+        skipped_waiting=[],
         num_waiting_for_streaming_input=0,
     )
     ticket = SimpleNamespace(old=8, new=6)
@@ -50,11 +52,13 @@ def test_armed_prefix_bridge_closes_cohort_for_scheduler_step(monkeypatch):
 
     ticket = SimpleNamespace(old=8, new=6)
     controller = SimpleNamespace(
-        fixed4_ablation=False, current_gamma=8,
+        fixed4_ablation=False,
+        current_gamma=8,
         even=SimpleNamespace(pending=ticket),
     )
     scheduler = SimpleNamespace(
-        running=[object(), object()], max_num_running_reqs=16,
+        running=[object(), object()],
+        max_num_running_reqs=16,
         _vspec_adaptive_controller=controller,
     )
     phase = SimpleNamespace(

@@ -55,7 +55,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--plugin-source", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--wheel", type=Path, help="Plugin wheel; optional when already installed")
     parser.add_argument(
-        "--prebuilt-backend-wheel", type=Path,
+        "--prebuilt-backend-wheel",
+        type=Path,
         help="Backend wheel built from the matched staged source; skip CPU rebuild",
     )
     parser.add_argument(
@@ -159,7 +160,18 @@ def commands(args: argparse.Namespace, backend_site: Path) -> list[tuple[str, li
         steps.append((name, command))
 
     if args.wheel is not None:
-        add("plugin", [sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(args.wheel)])
+        add(
+            "plugin",
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--force-reinstall",
+                "--no-deps",
+                str(args.wheel),
+            ],
+        )
     elif args.plugin_source is not None:
         add(
             "plugin",
