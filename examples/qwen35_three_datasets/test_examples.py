@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,12 @@ class PublicExampleTests(unittest.TestCase):
         paired._validate_static_compile_run_path(Path("/root/h2/runs/hle-verified/dynamic/r1"))
         with self.assertRaisesRegex(ValueError, "short --private-root"):
             paired._validate_static_compile_run_path(
-                Path("/root") / ("long-private-root-" * 6) / "runs" / "hle-verified" / "dynamic" / "r1"
+                Path("/root")
+                / ("long-private-root-" * 6)
+                / "runs"
+                / "hle-verified"
+                / "dynamic"
+                / "r1"
             )
 
     def test_native_operator_preflight_does_not_claim_dynamic_counter_snapshot(self):
@@ -66,9 +72,7 @@ class PublicExampleTests(unittest.TestCase):
                 patch.object(paired, "_eval_request", return_value=proof),
                 patch.object(paired, "_validate_operator_proof") as validate,
             ):
-                self.assertIsNone(
-                    paired._preflight_operator_proof({}, "native", run_dir, before)
-                )
+                self.assertIsNone(paired._preflight_operator_proof({}, "native", run_dir, before))
             validate.assert_called_once_with("native", proof, before, before)
             self.assertFalse((run_dir / "operator-before.json").exists())
 
@@ -79,13 +83,13 @@ class PublicExampleTests(unittest.TestCase):
             with (
                 patch.object(paired, "_eval_request", return_value=proof),
                 patch.object(
-                    paired, "_static_install_signature", return_value={0: {"pid": 10}, 1: {"pid": 11}}
+                    paired,
+                    "_static_install_signature",
+                    return_value={0: {"pid": 10}, 1: {"pid": 11}},
                 ),
                 patch.object(paired, "_dynamic_counter_inventory") as inventory,
             ):
-                self.assertIs(
-                    paired._preflight_operator_proof({}, "dynamic", run_dir, {}), proof
-                )
+                self.assertIs(paired._preflight_operator_proof({}, "dynamic", run_dir, {}), proof)
             inventory.assert_called_once_with(proof, {0: 10, 1: 11})
             self.assertEqual(paired.read_json(run_dir / "operator-before.json"), proof)
 
@@ -120,16 +124,19 @@ class PublicExampleTests(unittest.TestCase):
                     "dynamic_evaluation_dir": "/private/evaluation",
                 },
             }
-            with patch.dict(
-                os.environ,
-                {
-                    "ASCEND_API_KEY": "must-not-be-inherited",
-                    "ASCEND_HOME_PATH": str(cann),
-                    "ASCEND_OPP_PATH": str(opp),
-                    "VLLM_WORKER_MULTIPROC_METHOD": "fork",
-                },
-                clear=True,
-            ), patch.object(paired.Path, "home", return_value=root):
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "ASCEND_API_KEY": "must-not-be-inherited",
+                        "ASCEND_HOME_PATH": str(cann),
+                        "ASCEND_OPP_PATH": str(opp),
+                        "VLLM_WORKER_MULTIPROC_METHOD": "fork",
+                    },
+                    clear=True,
+                ),
+                patch.object(paired.Path, "home", return_value=root),
+            ):
                 for arm in ("native", "dynamic"):
                     run_dir = root / arm
                     env = paired._server_env(setup, arm, run_dir)
@@ -207,9 +214,7 @@ class PublicExampleTests(unittest.TestCase):
         config = common_config()
         config["kv_cache_memory_bytes"] = None
         for capacity in (2, 4, 6, 8):
-            pair = paired.aligned_configs(
-                config, "/models/qwen", "test-solver", 18080, capacity
-            )
+            pair = paired.aligned_configs(config, "/models/qwen", "test-solver", 18080, capacity)
             self.assertIsNone(pair["native"]["kv_cache_memory_bytes"])
             self.assertIsNone(pair["dynamic"]["kv_cache_memory_bytes"])
             self.assertEqual(
@@ -638,7 +643,11 @@ class PublicExampleTests(unittest.TestCase):
             root = Path(temp)
             python = root / "env" / "bin" / "python"
             python.parent.mkdir(parents=True)
-            python.symlink_to(sys.executable)
+            python.write_text(
+                "#!/bin/sh\nexec " + shlex.quote(sys.executable) + ' "$@"\n',
+                encoding="utf-8",
+            )
+            python.chmod(0o700)
             vllm = python.parent / "vllm"
             vllm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             vllm.chmod(0o700)
@@ -715,10 +724,36 @@ class PublicExampleTests(unittest.TestCase):
                 paired.prepare(rejected_binding)
             bound_common.pop("ASCEND_RT_VISIBLE_DEVICES")
             dump(common_env, bound_common)
-            dump(dynamic_env, {"HUST_VSPEC_HOT_STATIC_SHAPES": "14,70"})
-            rejected_args = Namespace(**{**vars(setup_args), "private_root": str(root / "rejected")})
-            with self.assertRaisesRegex(ValueError, "override must be 70"):
+            dump(dynamic_env, {"HUST_VSPEC_HOT_STATIC_SHAPES": "14,98"})
+            rejected_args = Namespace(
+                **{**vars(setup_args), "private_root": str(root / "rejected")}
+            )
+            with self.assertRaisesRegex(ValueError, "subset containing 70"):
                 paired.prepare(rejected_args)
+            dump(dynamic_env, {"HUST_VSPEC_HOT_STATIC_SHAPES": "14,70"})
+            paired_args = Namespace(**{**vars(setup_args), "private_root": str(root / "two-shape")})
+            with patch.object(paired, "_active_evaluation_dir", return_value=evaluation):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    paired.prepare(paired_args)
+            self.assertEqual(
+                paired.read_json(root / "two-shape" / "setup.json")["dynamic_env"][
+                    "HUST_VSPEC_HOT_STATIC_SHAPES"
+                ],
+                "14,70",
+            )
+            dump(dynamic_env, {"HUST_VSPEC_HOT_STATIC_SHAPES": "70,98"})
+            gamma6_args = Namespace(
+                **{**vars(setup_args), "private_root": str(root / "gamma6-shape")}
+            )
+            with patch.object(paired, "_active_evaluation_dir", return_value=evaluation):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    paired.prepare(gamma6_args)
+            self.assertEqual(
+                paired.read_json(root / "gamma6-shape" / "setup.json")["dynamic_env"][
+                    "HUST_VSPEC_HOT_STATIC_SHAPES"
+                ],
+                "70,98",
+            )
             self.assertEqual(setup["paths"]["native_python"], str(python))
             self.assertEqual(setup["paths"]["dynamic_python"], str(python))
             self.assertEqual(setup["paths"]["client_python"], str(python))
@@ -755,7 +790,7 @@ class PublicExampleTests(unittest.TestCase):
             module_command = json.loads(module_capture.getvalue())["server"]
             self.assertIn(
                 [str(python), "-m", "vllm.entrypoints.cli.main", "serve"],
-                [module_command[i:i + 4] for i in range(len(module_command) - 3)],
+                [module_command[i : i + 4] for i in range(len(module_command) - 3)],
             )
             warmup = root / "warmup.json"
             dump(warmup, warmup_manifest("mmlu-pro", plan, ["one"]))
@@ -778,20 +813,23 @@ class PublicExampleTests(unittest.TestCase):
             opp = cann / "opp"
             opp_tbe = opp / "built-in" / "op_impl" / "ai_core" / "tbe"
             opp_tbe.mkdir(parents=True)
-            with patch.dict(
-                paired.os.environ,
-                {
-                    "OPENAI_API_KEY": "private",
-                    "HF_TOKEN": "private",
-                    "AWS_SECRET_ACCESS_KEY": "private",
-                    "PYTORCH_NPU_ALLOC_CONF": "test-setting",
-                    "UNRELATED_VARIABLE": "excluded",
-                    "PYTHONPATH": "/sensitive/inherited/path",
-                    "ASCEND_HOME_PATH": str(cann),
-                    "ASCEND_OPP_PATH": str(opp),
-                },
-                clear=True,
-            ), patch.object(paired.Path, "home", return_value=root):
+            with (
+                patch.dict(
+                    paired.os.environ,
+                    {
+                        "OPENAI_API_KEY": "private",
+                        "HF_TOKEN": "private",
+                        "AWS_SECRET_ACCESS_KEY": "private",
+                        "PYTORCH_NPU_ALLOC_CONF": "test-setting",
+                        "UNRELATED_VARIABLE": "excluded",
+                        "PYTHONPATH": "/sensitive/inherited/path",
+                        "ASCEND_HOME_PATH": str(cann),
+                        "ASCEND_OPP_PATH": str(opp),
+                    },
+                    clear=True,
+                ),
+                patch.object(paired.Path, "home", return_value=root),
+            ):
                 server_env = paired._server_env(
                     paired._load_setup(work / "setup.json"), "native", root / "native-server"
                 )
@@ -848,10 +886,13 @@ class PublicExampleTests(unittest.TestCase):
                     "native_evaluation_dir": str(root),
                 },
             }
-            with patch.object(paired.Path, "home", return_value=home), patch.dict(
-                os.environ,
-                {"ASCEND_HOME_PATH": str(cann), "ASCEND_OPP_PATH": str(opp)},
-                clear=True,
+            with (
+                patch.object(paired.Path, "home", return_value=home),
+                patch.dict(
+                    os.environ,
+                    {"ASCEND_HOME_PATH": str(cann), "ASCEND_OPP_PATH": str(opp)},
+                    clear=True,
+                ),
             ):
                 first = paired._server_env(setup, "native", run_dir)
                 second = paired._server_env(setup, "native", run_dir)
@@ -1006,9 +1047,11 @@ class PublicExampleTests(unittest.TestCase):
             dump(dynamic_receipt_path, dynamic_receipt)
             with self.assertRaisesRegex(ValueError, "captured compiler keys differ"):
                 paired.compare(args)
-            dynamic_proof["results"][0]["static_runtime"]["compiler"][
-                "all_capture_keys"
-            ] = [1, 2, 3]
+            dynamic_proof["results"][0]["static_runtime"]["compiler"]["all_capture_keys"] = [
+                1,
+                2,
+                3,
+            ]
             dump(dynamic_proof_path, dynamic_proof)
             dynamic_receipt["operator_proof_sha256"] = paired.sha256(dynamic_proof_path)
             dump(dynamic_receipt_path, dynamic_receipt)

@@ -32,6 +32,24 @@ MODULES = {
     "hle-verified": "hust_eval_hle_verified",
     "frontierscience": "hust_eval_frontierscience",
 }
+AVAILABLE_HOT_STATIC_SHAPES = (14, 42, 70, 98, 126)
+
+
+def valid_hot_static_shapes(value: str) -> bool:
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(not part.isdecimal() for part in value.split(","))
+    ):
+        return False
+    shapes = tuple(int(part) for part in value.split(","))
+    return (
+        shapes == tuple(sorted(set(shapes)))
+        and 70 in shapes
+        and all(shape in AVAILABLE_HOT_STATIC_SHAPES for shape in shapes)
+    )
+
+
 REQUIRED_COMMON = {
     "dtype",
     "tensor_parallel_size",
@@ -299,15 +317,18 @@ def prepare(args: argparse.Namespace) -> None:
     dynamic_env = read_env(dynamic_env_file, dynamic=True)
     visibility_keys = {"ASCEND_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES"}
     if visibility_keys.intersection(common_env) or visibility_keys.intersection(dynamic_env):
-        raise ValueError("Device visibility must come from the host allocation, not the evaluation configuration")
+        raise ValueError(
+            "Device visibility must come from the host allocation, not the evaluation configuration"
+        )
     overlap = set(common_env) & set(dynamic_env)
     if overlap - {"HUST_VSPEC_HOT_STATIC_SHAPES"}:
         raise ValueError("Dynamic environment must not override a common setting")
-    if (
-        "HUST_VSPEC_HOT_STATIC_SHAPES" in overlap
-        and dynamic_env["HUST_VSPEC_HOT_STATIC_SHAPES"] != "70"
+    if "HUST_VSPEC_HOT_STATIC_SHAPES" in overlap and not valid_hot_static_shapes(
+        dynamic_env["HUST_VSPEC_HOT_STATIC_SHAPES"]
     ):
-        raise ValueError("v0.15.2 dynamic hot static shape override must be 70")
+        raise ValueError(
+            "dynamic hot static shape override must be an ordered supported subset containing 70"
+        )
     paths = {
         key: str(existing_executable(getattr(args, key), key))
         for key in ("native_python", "dynamic_python", "client_python")
@@ -330,9 +351,7 @@ def prepare(args: argparse.Namespace) -> None:
     if args.port < 1 or args.port > 65535 or not args.served_model:
         raise ValueError("A valid loopback port and served model name are required")
     native_capacity = getattr(args, "native_capacity", 4)
-    pair = aligned_configs(
-        common, str(model), args.served_model, args.port, native_capacity
-    )
+    pair = aligned_configs(common, str(model), args.served_model, args.port, native_capacity)
     for arm in ("native", "dynamic"):
         directory = Path(paths[f"{arm}_evaluation_dir"])
         if directory.name != "evaluation" or directory.parent.name != "vllm_hust_vspec":
@@ -478,7 +497,11 @@ def _validate_acl_import(python: str, env: dict[str, str], site: Path) -> None:
         check=False,
     )
     if probe.returncode:
-        raise RuntimeError("Selected server Python cannot import acl from the selected CANN site")
+        detail = probe.stderr.decode("utf-8", errors="replace").strip()[:500]
+        raise RuntimeError(
+            "Selected server Python cannot import acl from the selected CANN site"
+            + (f": {detail}" if detail else "")
+        )
 
 
 def _server_env(setup: dict[str, Any], arm: str, run_dir: Path) -> dict[str, str]:
@@ -492,8 +515,12 @@ def _server_env(setup: dict[str, Any], arm: str, run_dir: Path) -> dict[str, str
         raise ValueError("Server environment cannot inherit credential variables")
     env.update(setup["common_env"])
     visibility_keys = {"ASCEND_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES"}
-    if visibility_keys.intersection(setup["common_env"]) or visibility_keys.intersection(setup["dynamic_env"]):
-        raise ValueError("Device visibility must come from the host allocation, not the evaluation configuration")
+    if visibility_keys.intersection(setup["common_env"]) or visibility_keys.intersection(
+        setup["dynamic_env"]
+    ):
+        raise ValueError(
+            "Device visibility must come from the host allocation, not the evaluation configuration"
+        )
     if arm == "dynamic":
         env.update(setup["dynamic_env"])
     if arm == "native":
@@ -522,8 +549,10 @@ def _server_env(setup: dict[str, Any], arm: str, run_dir: Path) -> dict[str, str
         PYTHONPATH=os.pathsep.join(import_paths),
     )
     expected_hot_shapes = "14,42,70,98,126"
-    if arm == "dynamic" and setup["dynamic_env"].get("HUST_VSPEC_HOT_STATIC_SHAPES") == "70":
-        expected_hot_shapes = "70"
+    if arm == "dynamic":
+        dynamic_hot_shapes = setup["dynamic_env"].get("HUST_VSPEC_HOT_STATIC_SHAPES")
+        if dynamic_hot_shapes is not None and valid_hot_static_shapes(dynamic_hot_shapes):
+            expected_hot_shapes = dynamic_hot_shapes
     if (
         env.get("HUST_VSPEC_CAPTURE_SAFE_STATIC") != "1"
         or env.get("HUST_VSPEC_HOT_STATIC_SHAPES") != expected_hot_shapes
@@ -713,7 +742,9 @@ def _validate_runtime_metadata(
         "model_text_type",
     )
     for row in rows:
-        capacity = expected_capacity if expected_capacity is not None else (4 if arm == "native" else 8)
+        capacity = (
+            expected_capacity if expected_capacity is not None else (4 if arm == "native" else 8)
+        )
         if row["arm"] != arm or row["configured_speculative_capacity"] != capacity:
             raise RuntimeError("Evaluation worker arm or capacity mismatch")
         if row["vspec_module_loaded"] != (arm == "dynamic"):
@@ -1074,7 +1105,8 @@ def _prepare_timing(
     )
     before = _eval_request(setup, "vspec-evaluation-metadata")
     runtime_common = _validate_runtime_metadata(
-        arm, before,
+        arm,
+        before,
         setup.get("native_capacity", 4) if arm == "native" else 8,
         setup.get("requested_kv_cache_memory_bytes", "unspecified"),
     )
@@ -1092,8 +1124,7 @@ def _preflight_operator_proof(
         _validate_operator_proof(arm, preflight, before, before)
         return None
     identities = {
-        rank: install["pid"]
-        for rank, install in _static_install_signature(arm, before).items()
+        rank: install["pid"] for rank, install in _static_install_signature(arm, before).items()
     }
     _dynamic_counter_inventory(preflight, identities)
     write_new(run_dir / "operator-before.json", preflight)
@@ -1209,8 +1240,7 @@ def run(args: argparse.Namespace) -> None:
     # their console script into the virtual environment. Both forms run with
     # the same verified interpreter and installed backend.
     vllm_command = (
-        [str(vllm_cli)] if vllm_cli.is_file()
-        else [python, "-m", "vllm.entrypoints.cli.main"]
+        [str(vllm_cli)] if vllm_cli.is_file() else [python, "-m", "vllm.entrypoints.cli.main"]
     )
     server_cmd = [
         python,
@@ -1308,11 +1338,15 @@ def run(args: argparse.Namespace) -> None:
             timing_ended_utc = datetime.now(UTC).isoformat()
             usage = _record_usage(dataset, solver_out, case_ids)
             after = _eval_request(setup, "vspec-evaluation-metadata")
-            if _validate_runtime_metadata(
-                arm, after,
-                setup.get("native_capacity", 4) if arm == "native" else 8,
-                setup.get("requested_kv_cache_memory_bytes", "unspecified"),
-            ) != runtime_common:
+            if (
+                _validate_runtime_metadata(
+                    arm,
+                    after,
+                    setup.get("native_capacity", 4) if arm == "native" else 8,
+                    setup.get("requested_kv_cache_memory_bytes", "unspecified"),
+                )
+                != runtime_common
+            ):
                 raise RuntimeError("Shared runtime configuration changed during the run")
             if _static_install_signature(arm, before) != _static_install_signature(arm, after):
                 raise RuntimeError("Static compiler install changed during the timed run")
@@ -1416,9 +1450,10 @@ def _quality_from_summary(
         raise RuntimeError("Judge summary belongs to a different frozen plan")
     tracks = summary["tracks"]
     if dataset == "hle-verified":
-        if set(tracks) != {"gold", "revision"} or sum(
-            stats["total"] for stats in tracks.values()
-        ) != solver["case_count"]:
+        if (
+            set(tracks) != {"gold", "revision"}
+            or sum(stats["total"] for stats in tracks.values()) != solver["case_count"]
+        ):
             raise RuntimeError("HLE score does not cover the complete mixed selection")
         for stats in tracks.values():
             if (
@@ -1453,9 +1488,10 @@ def _quality_from_summary(
     else:
         track = "olympiad"
         selected_tracks = solver["selected_tracks"]
-        if not isinstance(selected_tracks, dict) or sum(selected_tracks.values()) != solver[
-            "case_count"
-        ]:
+        if (
+            not isinstance(selected_tracks, dict)
+            or sum(selected_tracks.values()) != solver["case_count"]
+        ):
             raise RuntimeError("FrontierScience selected track inventory is incomplete")
         for name, count in selected_tracks.items():
             if tracks[name]["total"] != count:
@@ -1538,7 +1574,9 @@ def score(args: argparse.Namespace) -> None:
             resume_judge = (grades / "run.json").is_file()
             if resume_judge:
                 judge_cmd.append("--resume")
-            with (run_dir / "judge.log").open("a" if resume_judge else "x", encoding="utf-8") as log:
+            with (run_dir / "judge.log").open(
+                "a" if resume_judge else "x", encoding="utf-8"
+            ) as log:
                 subprocess.run(
                     judge_cmd,
                     env=_client_env(args.client_source),
@@ -1567,15 +1605,13 @@ def score(args: argparse.Namespace) -> None:
                     check=True,
                 )
         summary = read_json(summary_path / "summary.json")
-        if (
-            summary.get("solver_index_sha256") != sha256(Path(receipt["solver_output"]) / "index.json")
-            or summary.get("judge_index_sha256") != sha256(grades / "index.json")
-        ):
+        if summary.get("solver_index_sha256") != sha256(
+            Path(receipt["solver_output"]) / "index.json"
+        ) or summary.get("judge_index_sha256") != sha256(grades / "index.json"):
             raise RuntimeError("Judge summary index hashes differ from saved solver/judge records")
         tracks = summary.get("tracks", {})
         transport_failures = sum(
-            int(stats.get("judge_transport_failures", 0))
-            for stats in tracks.values()
+            int(stats.get("judge_transport_failures", 0)) for stats in tracks.values()
         )
         if transport_failures:
             raise RuntimeError(
@@ -1630,9 +1666,7 @@ def compare(args: argparse.Namespace) -> None:
         summary_hash = sha256(summary_path)
         if score_result.get("summary_sha256") != summary_hash:
             raise ValueError(f"Missing or altered {arm} score summary")
-        expected_quality = _quality_from_summary(
-            solver["dataset"], read_json(summary_path), solver
-        )
+        expected_quality = _quality_from_summary(solver["dataset"], read_json(summary_path), solver)
         if canonical_sha256(score_result["quality"]) != canonical_sha256(expected_quality):
             raise ValueError(f"{arm} score quality differs from its summary")
         scoring_artifacts[arm] = {

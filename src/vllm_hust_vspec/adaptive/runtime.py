@@ -92,6 +92,25 @@ def _adaptive_scheduled_batch_size(
     return int(num_scheduled_requests)
 
 
+def _effective_adaptive_refill_batch(
+    method: str,
+    configured_batch: int,
+    backend_refill_enabled: bool,
+) -> int:
+    """Resolve admission cadence independently from adaptive draft depth."""
+    if backend_refill_enabled:
+        return 1
+    if configured_batch:
+        return configured_batch
+    if method == "draft_model":
+        return 8
+    if method == "mtp":
+        # Per-slot admission preserves the long-reasoning quality observed with
+        # native MTP. Coalescing remains an explicit throughput experiment.
+        return 1
+    return 4
+
+
 def _adaptive_initial_cohort_started_at(
     scheduler: Any,
     num_running: int,
@@ -1025,40 +1044,53 @@ def _synchronize_mtp_width_transition(
         )
     )
     growth_stage = None
-    if isinstance(quiescent_growth_receipt,dict) and quiescent_growth_receipt.get('kind')=='even_round':
+    if (
+        isinstance(quiescent_growth_receipt, dict)
+        and quiescent_growth_receipt.get("kind") == "even_round"
+    ):
         from .even_fence_contract import consume
-        if os.environ.get('HUST_VSPEC_EVEN_ROUND_ENABLE')!='1':
-            raise RuntimeError('Even transition marker without explicit enable')
-        consume(runner,quiescent_growth_receipt,previous_gamma,gamma,os.getpid())
+
+        if os.environ.get("HUST_VSPEC_EVEN_ROUND_ENABLE") != "1":
+            raise RuntimeError("Even transition marker without explicit enable")
+        consume(runner, quiescent_growth_receipt, previous_gamma, gamma, os.getpid())
         if synchronize is None:
             import torch
-            synchronize=torch.npu.synchronize
+
+            synchronize = torch.npu.synchronize
         synchronize()
-        runner._vspec_mtp_synchronized_gamma=gamma
-        return previous_gamma!=gamma
-    if isinstance(quiescent_growth_receipt, dict) and quiescent_growth_receipt.get('stage') == 'prefix_shrink':
+        runner._vspec_mtp_synchronized_gamma = gamma
+        return previous_gamma != gamma
+    if (
+        isinstance(quiescent_growth_receipt, dict)
+        and quiescent_growth_receipt.get("stage") == "prefix_shrink"
+    ):
         from vllm_hust_vspec.config import q35_tail_prefix_shrink_enabled
+
         from .prefix_shrink import consume_prefix_shrink
+
         if not q35_tail_prefix_shrink_enabled():
-            raise RuntimeError('Private accepted-prefix shrink is disabled')
+            raise RuntimeError("Private accepted-prefix shrink is disabled")
         consume_prefix_shrink(runner, quiescent_growth_receipt, previous_gamma, gamma)
         if synchronize is None:
             import torch
+
             synchronize = torch.npu.synchronize
         synchronize()
         runner._vspec_mtp_synchronized_gamma = gamma
         return True
     if quiescent_growth_receipt is not None:
         from .quiescent_plan import consume_worker_fence
+
         growth_stage = consume_worker_fence(runner, quiescent_growth_receipt, previous_gamma, gamma)
         if synchronize is None:
             import torch
+
             synchronize = torch.npu.synchronize
         synchronize()
     if previous_gamma == gamma:
         runner._vspec_mtp_synchronized_gamma = gamma
         return False
-    if not empty_cohort_boundary and growth_stage != 'bridge':
+    if not empty_cohort_boundary and growth_stage != "bridge":
         raise RuntimeError(
             "MTP async width changed outside an empty cohort boundary: "
             f"previous={previous_gamma}, next={gamma}"
@@ -1334,12 +1366,13 @@ def _online_initial_gamma(
         # arms remain available to the online model and UCB selector.
         return min(max_gamma, max(min_gamma, 5))
     if method == "mtp":
-        if os.environ.get('HUST_VSPEC_EVEN_ROUND_ENABLE') == '1':
-            if (min_gamma,max_gamma)!=(2,8):
-                raise RuntimeError('Even-round MTP requires [2,8]')
-            if os.environ.get('HUST_ISSUE18_B16_ARM')=='fixed4':
+        if os.environ.get("HUST_VSPEC_EVEN_ROUND_ENABLE") == "1":
+            if (min_gamma, max_gamma) != (2, 8):
+                raise RuntimeError("Even-round MTP requires [2,8]")
+            if os.environ.get("HUST_ISSUE18_B16_ARM") == "fixed4":
                 return 4
             from .even_round import initial_even_gamma_from_env
+
             return initial_even_gamma_from_env()
         # MTP2 rolls the two-layer head repeatedly. Gamma 4 is the measured
         # B16 knee while the configured even-width arms remain candidates.
@@ -2376,10 +2409,16 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
                 "max_batched_tokens": int(self.scheduler_config.max_num_batched_tokens),
             }
             if settings.adaptive_policy == "online":
-                mtp_boundary_probe_observations = int(
-                    os.environ.get("HUST_VSPEC_MTP_BOUNDARY_FRONTIER_PROBE_OBS",
-                                   os.environ.get("HUST_VSPEC_MTP_BOUNDARY_G6_PROBE_OBS", "0"))
-                ) if settings.method == "mtp" else 0
+                mtp_boundary_probe_observations = (
+                    int(
+                        os.environ.get(
+                            "HUST_VSPEC_MTP_BOUNDARY_FRONTIER_PROBE_OBS",
+                            os.environ.get("HUST_VSPEC_MTP_BOUNDARY_G6_PROBE_OBS", "0"),
+                        )
+                    )
+                    if settings.method == "mtp"
+                    else 0
+                )
                 if mtp_boundary_probe_observations and not stateful_cohort_locked:
                     raise RuntimeError(
                         "MTP frontier boundary probing requires the async cohort lock"
@@ -2411,9 +2450,7 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
                         settings.adaptive_max_gamma,
                         int(self.scheduler_config.max_num_seqs),
                     ),
-                    boundary_frontier_probe_after_observations=(
-                        mtp_boundary_probe_observations
-                    ),
+                    boundary_frontier_probe_after_observations=(mtp_boundary_probe_observations),
                 )
             else:
                 assert profile is not None
@@ -2448,6 +2485,19 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
             self._vspec_adaptive_native_eagle3_refill = _eagle3_cohort_refill_enabled(
                 settings.method,
                 original_schedule,
+            )
+            self._vspec_adaptive_refill_batch = _effective_adaptive_refill_batch(
+                settings.method,
+                settings.adaptive_refill_batch,
+                self._vspec_adaptive_native_eagle3_refill,
+            )
+            logger.info(
+                "vSpec Adaptive refill admission: method=%s configured=%d "
+                "effective=%d backend_refill=%s",
+                settings.method,
+                settings.adaptive_refill_batch,
+                self._vspec_adaptive_refill_batch,
+                self._vspec_adaptive_native_eagle3_refill,
             )
             self._vspec_adaptive_initial_cohort_size = max(
                 int(os.environ.get("HUST_VSPEC_ADAPTIVE_INITIAL_COHORT_SIZE", "0")),
@@ -2499,14 +2549,7 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
             )
             num_running = len(self.running) + self.num_waiting_for_streaming_input
             previous_max_num_running_reqs = self.max_num_running_reqs
-            refill_batch = settings.adaptive_refill_batch
-            if refill_batch == 0:
-                refill_batch = 8 if settings.method == "draft_model" else 4
-            if self._vspec_adaptive_native_eagle3_refill:
-                # The backend scheduler wrapper already owns refill coalescing.
-                # Applying a second, slightly different limiter here creates
-                # avoidable tail stalls and diverges from the fixed-gamma path.
-                refill_batch = 1
+            refill_batch = self._vspec_adaptive_refill_batch
             num_waiting = len(self.waiting) + len(self.skipped_waiting)
             free_slots = previous_max_num_running_reqs - num_running
             refill_target = min(refill_batch, num_waiting)
@@ -2553,9 +2596,7 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
                 preselected_decision = self._vspec_adaptive_controller.choose(
                     anticipated_batch_size,
                     0,
-                    at_cohort_boundary=(
-                        settings.method == "mtp" and stateful_cohort_locked
-                    ),
+                    at_cohort_boundary=(settings.method == "mtp" and stateful_cohort_locked),
                 )
                 schedule_gamma = preselected_decision.gamma
 
@@ -2666,15 +2707,11 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
                 # The marker describes the schedule that actually has work.
                 # A prior empty schedule may already have selected the new
                 # width, so `decision.changed` alone is insufficient here.
-                scheduler_output.vspec_adaptive_empty_cohort_boundary = (
-                    num_running == 0
-                )
+                scheduler_output.vspec_adaptive_empty_cohort_boundary = num_running == 0
             if preselected_decision is not None and settings.method == "mtp":
                 # Only a nonempty schedule starts the one-cohort probe. An
                 # empty scheduler output must not consume the probe budget.
-                self._vspec_adaptive_controller.mark_boundary_probe_started(
-                    decision.gamma
-                )
+                self._vspec_adaptive_controller.mark_boundary_probe_started(decision.gamma)
             scheduler_output.vspec_adaptive_batch_size = batch_size
             scheduler_output.vspec_adaptive_context_tokens = context_tokens
             _update_async_next_frame_gamma(
@@ -2716,8 +2753,8 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
         ) -> Any:
             controller = self._vspec_adaptive_controller
             if settings.adaptive_policy == "online":
-                if hasattr(controller,'begin_verified_round'):
-                    controller.begin_verified_round(self,scheduler_output)
+                if hasattr(controller, "begin_verified_round"):
+                    controller.begin_verified_round(self, scheduler_output)
                 controller.begin_step_feedback()
             try:
                 result = original_update_from_output(
@@ -3337,7 +3374,9 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
                         False,
                     )
                 ),
-                quiescent_growth_receipt=getattr(scheduler_output, 'vspec_q35_quiescent_growth_receipt', None),
+                quiescent_growth_receipt=getattr(
+                    scheduler_output, "vspec_q35_quiescent_growth_receipt", None
+                ),
             )
             native_query_width = _eagle3_native_anchor_query_width(
                 self,
