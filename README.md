@@ -77,13 +77,32 @@ batch-uniform 投机预算；online 还可叠加当前轮逐请求置信停止�
 [`docs/vspec_adaptive_npu_report_20260902.md`](docs/vspec_adaptive_npu_report_20260902.md)。
 无离线 profile 的在线策略实现和 NPU 对比见
 [`docs/vspec_online_adaptive_npu_report_20260902.md`](docs/vspec_online_adaptive_npu_report_20260902.md)。
-最新同卡 GSM8K B128 `1.518x` 恢复验证、工程模板 GSM8K 与 ARC-Easy 结果见
+历史同卡 Qwen2.5 GSM8K B128 `1.518x` 恢复验证、工程模板 GSM8K 与 ARC-Easy 结果见
 [`docs/gsm8k_b128_recovery_and_arc_easy_20260913.md`](https://github.com/vLLM-HUST/vllm-hust-benchmark/blob/9b81690f767aca56524ec6651535a9b8d484a4c3/archive/mod-git-20261022/website-source-vllm-hust-vSpec/snapshot/docs/gsm8k_b128_recovery_and_arc_easy_20260913.md)。
 离线 profile 可用 `vllm-hust-vspec-profile` 自动采集固定 gamma component
 stats、选择 batch policy 并保存完整 measurement manifest。
 
 默认开启依据当前 Qwen2.5 B128 的端到端结果；其他模型、batch 和数据分布仍应以
 自身吞吐测试为准。在线控制器会自适应 gamma，但不保证每一种负载都优于固定 gamma。
+
+### Qwen3.5 MTP 的实验适用范围
+
+| 测试条件 | 对照结果 | 建议 |
+|---|---|---|
+| Qwen3.5-35B-A3B，双 910B2，BF16、TP2+EP、B16，MMLU-Pro 冻结 56 题，2026-10-27 | [匹配投机深度的三轮对照](https://github.com/vLLM-HUST/llm-workloads-and-benchmarks/blob/0ce4365692c335f31e2cbbb043d251e7f3d185ec/reports/runtime-mod-review-20261027/research/speculative-mmlu-pro/gamma4/RESULTS.md)中，原生 MTP4 和 vSpec 的输出吞吐中位数分别为 811.05 和 795.60 token/s，后者低 1.905% | 该配置保留为实验选项，优先使用原生 MTP4 |
+| 同题单的[后续复测](examples/issue18_frozen56/README.md) | 图模式、兼容代码和候选深度已变化 | 单独报告，不能归因到一次切档 |
+| Qwen2.5，GSM8K B128 | 上文的 1.518× 是这一负载的历史记录 | 不外推到 Qwen3.5 |
+
+每轮输出 token 数除以正式生成耗时，排除加载和预热，再分别取三轮中位数。两臂输出长度及截断数不同，
+仍有图覆盖和运行时差异。早期对 MTP2 的约 1.17× 耗时比还改变了投机深度，不能据此分离动态策略的贡献。
+
+**为何开启自适应后仍保持 gamma 4？** [三轮摘要](https://github.com/vLLM-HUST/llm-workloads-and-benchmarks/blob/0ce4365692c335f31e2cbbb043d251e7f3d185ec/reports/runtime-mod-review-20261027/research/speculative-mmlu-pro/gamma4/results.json)均记录
+`initial_gamma=4`、`gamma_switches=0`。[归档配置](https://github.com/vLLM-HUST/llm-workloads-and-benchmarks/blob/0ce4365692c335f31e2cbbb043d251e7f3d185ec/reports/runtime-mod-review-20261027/research/speculative-mmlu-pro/q35-environments.json)
+启用异步 MTP 和 online 策略，范围为 2 到 6，未列出 `HUST_VSPEC_MTP_ASYNC_RUNTIME_SWITCH`。
+按 [#18 审查版本的调度逻辑](https://github.com/vLLM-HUST/vllm-hust-vSpec/blob/4e17b6bb6f9957dd4427f112da0bfc3d08bf24ae/src/vllm_hust_vspec/adaptive/runtime.py#L2396-L2514)，
+该开关默认关闭，[仍有运行中请求时保持当前宽度](https://github.com/vLLM-HUST/vllm-hust-vSpec/blob/4e17b6bb6f9957dd4427f112da0bfc3d08bf24ae/src/vllm_hust_vspec/adaptive/runtime.py#L202-L220)。
+运行队列排空且有待处理请求时，若未暂缓首批且未锁定仅目标模型路径，控制器可重新选档。
+只有新旧宽度不同时才发生切换。归档未开启逐步决策跟踪，无法仅凭零切换区分缺少重选机会和重选后仍取 4。
 
 ## 目录
 
