@@ -1000,7 +1000,12 @@ def _stop_owned_server(process: subprocess.Popen[Any]) -> None:
 
 def _record_usage(dataset: str, output: Path, expected_ids: list[str]) -> dict[str, Any]:
     files = sorted((output / "requests").glob("*.json"))
-    records = [read_json(path) for path in files]
+    records = []
+    hashes = {}
+    for path in files:
+        raw = path.read_bytes()
+        records.append(json.loads(raw.decode("utf-8")))
+        hashes[path.name] = hashlib.sha256(raw).hexdigest()
     if any(path.stem != row.get("case_id") for path, row in zip(files, records, strict=True)):
         raise RuntimeError("Client request filename does not match its case ID")
     if len(records) != len(expected_ids) or {row.get("case_id") for row in records} != set(
@@ -1030,7 +1035,7 @@ def _record_usage(dataset: str, output: Path, expected_ids: list[str]) -> dict[s
         "completion_tokens": tokens,
         "transport_or_response_failures": failures,
         "statuses": dict(statuses),
-        "record_hashes": {path.name: sha256(path) for path in files},
+        "record_hashes": hashes,
     }
 
 
@@ -1142,9 +1147,32 @@ def _verify_record_hashes(run_dir: Path, receipt: dict[str, Any]) -> None:
         or len(expected) != receipt.get("case_count")
     ):
         raise ValueError("Timed request hash inventory is incomplete")
-    actual = {path.name: sha256(path) for path in (output / "requests").glob("*.json")}
-    if actual != expected:
+    if not expected or any(not name.endswith(".json") for name in expected):
+        raise ValueError("Timed request inventory has no valid case IDs")
+    try:
+        usage = _record_usage(receipt["dataset"], output, [name[:-5] for name in expected])
+    except RuntimeError as exc:
+        raise ValueError("Timed request records changed after generation") from exc
+    if usage["record_hashes"] != expected:
         raise ValueError("Timed request records changed after generation")
+    tokens = receipt.get("completion_tokens")
+    if (
+        type(tokens) is not int
+        or tokens != usage["completion_tokens"]
+        or usage["transport_or_response_failures"]
+    ):
+        raise ValueError("Timed completion totals or failures disagree with request records")
+    wall = receipt.get("client_wall_seconds")
+    rate = receipt.get("output_tokens_per_second")
+    if (
+        type(wall) not in (float, int)
+        or not math.isfinite(wall)
+        or wall <= 0
+        or type(rate) not in (float, int)
+        or not math.isfinite(rate)
+        or rate != tokens / wall
+    ):
+        raise ValueError("Timed throughput differs from completion tokens / client wall time")
 
 
 def _verify_warmup_record_hashes(run_dir: Path, receipt: dict[str, Any]) -> None:
@@ -1688,6 +1716,8 @@ def compare(args: argparse.Namespace) -> None:
         runs[arm] = (solver, score_result)
     native, native_score = runs["native"]
     dynamic, dynamic_score = runs["dynamic"]
+    if native["record_hashes"].keys() != dynamic["record_hashes"].keys():
+        raise ValueError("Paired runs disagree on timed case IDs")
     for key in (
         "dataset",
         "case_count",
