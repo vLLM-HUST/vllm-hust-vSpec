@@ -924,7 +924,10 @@ class PublicExampleTests(unittest.TestCase):
                 capture_keys = [5, 10] if arm == "native" else [1, 2, 3]
                 install_key = "static_install" if arm == "native" else "static"
                 for case_id in ("one", "two"):
-                    dump(output / "requests" / f"{case_id}.json", {"case_id": case_id})
+                    dump(
+                        output / "requests" / f"{case_id}.json",
+                        {"case_id": case_id, "success": True, "usage": {"completion_tokens": 60}},
+                    )
                 hashes = {}
                 for name, key in (
                     ("worker-before.json", "worker_before_sha256"),
@@ -985,6 +988,8 @@ class PublicExampleTests(unittest.TestCase):
                         },
                         "client_exit_code": 0,
                         "transport_or_response_failures": 0,
+                        "completion_tokens": 120,
+                        "client_wall_seconds": 1.2,
                         "output_tokens_per_second": 100,
                         "native_worker": None,
                         "selected_tracks": None,
@@ -1018,13 +1023,49 @@ class PublicExampleTests(unittest.TestCase):
             dump(root / "native" / "solver" / "requests" / "one.json", {"case_id": "changed"})
             with self.assertRaisesRegex(ValueError, "changed after generation"):
                 paired.compare(args)
-            dump(root / "native" / "solver" / "requests" / "one.json", {"case_id": "one"})
+            dump(
+                root / "native" / "solver" / "requests" / "one.json",
+                {"case_id": "one", "success": True, "usage": {"completion_tokens": 60}},
+            )
             native_receipt_path = root / "native" / "solver-receipt.json"
             native_receipt = paired.read_json(native_receipt_path)
             native_receipt["native_worker"] = "native_static_worker.NativeEvaluationWorker"
             dump(native_receipt_path, native_receipt)
             dynamic_receipt_path = root / "dynamic" / "solver-receipt.json"
             dynamic_receipt = paired.read_json(dynamic_receipt_path)
+            for field, value in (
+                ("output_tokens_per_second", 120),
+                ("completion_tokens", 144),
+                ("client_wall_seconds", 0),
+                ("client_wall_seconds", True),
+                ("client_wall_seconds", float("inf")),
+            ):
+                with self.subTest(field=field, value=value):
+                    dump(dynamic_receipt_path, {**dynamic_receipt, field: value})
+                    with self.assertRaisesRegex(ValueError, "Timed"):
+                        paired.compare(args)
+
+            requests = root / "dynamic" / "solver" / "requests"
+            other = requests / "other.json"
+            first = requests / "one.json"
+            first_record = paired.read_json(first)
+            first.unlink()
+            dump(other, {**first_record, "case_id": "other"})
+            dump(
+                dynamic_receipt_path,
+                {
+                    **dynamic_receipt,
+                    "record_hashes": {
+                        path.name: paired.sha256(path) for path in requests.glob("*.json")
+                    },
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "case IDs"):
+                paired.compare(args)
+            other.unlink()
+            dump(first, first_record)
+
+            dynamic_receipt["client_wall_seconds"] = 1.0
             dynamic_receipt["output_tokens_per_second"] = 120
             dump(dynamic_receipt_path, dynamic_receipt)
             capture = io.StringIO()
