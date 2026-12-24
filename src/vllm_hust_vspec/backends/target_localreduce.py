@@ -30,6 +30,7 @@ _LOCAL_TARGET_SHARD: ContextVar[tuple[int, int] | None] = ContextVar(
     "vspec_target_localreduce_shard", default=None
 )
 _MIN_TOKENS_CLASS: type | None = None
+_FUSED_TARGET_VOTE_STATE: tuple[Any, torch.Tensor, torch.Tensor] | None = None
 
 
 def _packed_greedy(logits: torch.Tensor) -> torch.Tensor:
@@ -38,9 +39,20 @@ def _packed_greedy(logits: torch.Tensor) -> torch.Tensor:
 
     group = get_tp_group()
     n, local_vocab = logits.shape
-    if logits.dtype not in (torch.float32, torch.bfloat16, torch.float16) or local_vocab * group.world_size >= 2**24:
-        raise RuntimeError('Packed greedy reduction requires FP32/FP16/BF16 logits and vocabulary below2**24')
+    if (
+        logits.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or local_vocab * group.world_size >= 2**24
+    ):
+        raise RuntimeError(
+            "Packed greedy reduction requires FP32/FP16/BF16 logits and vocabulary below2**24"
+        )
     values, local_ids = logits.max(dim=-1)
+    fused = _FUSED_TARGET_VOTE_STATE
+    if fused is not None and values.dtype in (torch.float32, torch.bfloat16):
+        kernel, global_ids, counter = fused
+        packed = kernel.pack(values, local_ids, global_ids)
+        gathered = group.all_gather(packed, dim=0)
+        return kernel.unpack(gathered, counter)
     global_ids = local_ids.to(torch.float32) + group.rank_in_group * local_vocab
     packed = torch.stack((values.float(), global_ids), dim=-1)
     gathered = group.all_gather(packed, dim=-1).reshape(n, group.world_size, 2)
@@ -50,16 +62,59 @@ def _packed_greedy(logits: torch.Tensor) -> torch.Tensor:
     return gathered[:, :, 1].gather(1, winner).squeeze(1).to(torch.int64)
 
 
+def _prepare_fused_target_vote(rank: int, local_vocab: int, device: torch.device) -> None:
+    """Allocate and warm the proved TP2 rank-major vote primitive."""
+    from vllm.distributed.parallel_state import get_tp_group
+
+    from vllm_hust_vspec._vendor.operators.proposal_vote import kernel
+
+    global _FUSED_TARGET_VOTE_STATE
+    if _FUSED_TARGET_VOTE_STATE is not None:
+        raise RuntimeError("Duplicate target fused-vote initialization")
+    group = get_tp_group()
+    with torch.inference_mode(False):
+        global_ids = torch.arange(
+            rank * local_vocab,
+            (rank + 1) * local_vocab,
+            dtype=torch.int64,
+            device=device,
+        )
+        counter = torch.zeros(8193, dtype=torch.int32, device=device)
+        # N is do_not_specialize and both kernels use a fixed block size, but
+        # Triton still specializes pointer dtypes.  The local head normally
+        # reaches this path as FP32 while a future compatible processor may
+        # preserve BF16.  Warm both explicitly while the serving JIT scope is
+        # open.  N=1 covers ordinary decode and N=5 mirrors one MTP4 request.
+        # The standard B0/B1 clients start with cohorts of 14 or 16 requests,
+        # so also exercise their 70/80-row collectives here.  N itself is not
+        # specialized by either Triton kernel, but the first collective for a
+        # new message size can otherwise leak into the first-request TTFT.
+        for dtype in (torch.float32, torch.bfloat16):
+            for nrows in (1, 5, 70, 80):
+                values = torch.zeros(nrows, dtype=dtype, device=device)
+                indices = torch.zeros(nrows, dtype=torch.int64, device=device)
+                packed = kernel.pack(values, indices, global_ids)
+                gathered = group.all_gather(packed, dim=0)
+                tokens = kernel.unpack(gathered, counter)
+                if tokens.shape != (nrows,) or tokens.dtype != torch.int64:
+                    raise RuntimeError("Unexpected target fused-vote warmup output")
+    _FUSED_TARGET_VOTE_STATE = (kernel, global_ids, counter)
+    print(
+        f"[q35-target-fused-vote-load] pid={os.getpid()} rank={rank} local_vocab={local_vocab}",
+        flush=True,
+    )
+
+
 def _combined_stop_mask(processor, draft_counts, rank, local_vocab):
     """Map native bonus/draft MinTokens masks onto the unsplit logit rows."""
     signature_entries = []
     for row, (minimum, outputs, stops, structured) in processor.min_toks.items():
         if structured:
-            raise RuntimeError('Structured MinTokens cannot use local greedy sampling')
+            raise RuntimeError("Structured MinTokens cannot use local greedy sampling")
         masked_drafts = min(max(minimum - len(outputs), 0), draft_counts[row])
         signature_entries.append((row, masked_drafts, tuple(sorted(stops))))
     signature = (tuple(draft_counts), rank, local_vocab, tuple(signature_entries))
-    cached = getattr(processor, '_vspec_combined_stop_mask', None)
+    cached = getattr(processor, "_vspec_combined_stop_mask", None)
     if cached is not None and cached[0] == signature:
         return cached[1]
     starts = [0]
@@ -68,14 +123,20 @@ def _combined_stop_mask(processor, draft_counts, rank, local_vocab):
     rows, tokens = [], []
     offset = rank * local_vocab
     for request, masked_drafts, stops in signature_entries:
-        positions = [starts[request + 1] - 1, *range(starts[request], starts[request] + masked_drafts)]
+        positions = [
+            starts[request + 1] - 1,
+            *range(starts[request], starts[request] + masked_drafts),
+        ]
         for stop in stops:
             if offset <= stop < offset + local_vocab:
                 rows.extend(positions)
                 tokens.extend([stop - offset] * len(positions))
     mask = None
     if rows:
-        mask = (processor._device_tensor(rows, torch.int64), processor._device_tensor(tokens, torch.int64))
+        mask = (
+            processor._device_tensor(rows, torch.int64),
+            processor._device_tensor(tokens, torch.int64),
+        )
     processor._vspec_combined_stop_mask = (signature, mask)
     return mask
 
@@ -119,10 +180,7 @@ def _safe_min_tokens_processor(processor: Any, batch_size: int) -> bool:
             or structured
         ):
             return False
-        if any(
-            not isinstance(tok, Integral) or not 0 <= tok < 248320
-            for tok in stop_ids
-        ):
+        if any(not isinstance(tok, Integral) or not 0 <= tok < 248320 for tok in stop_ids):
             return False
     return True
 
@@ -354,9 +412,7 @@ def _install_min_tokens_local_masks(min_tokens_class: type) -> None:
                 raise RuntimeError("Structured MinTokens restore is not local-safe")
             n_mask = min(max(min_toks - len(output_ids), 0), num_draft_tokens[req_idx])
             local_stop_ids = [
-                tok - offset
-                for tok in stop_ids
-                if offset <= tok < offset + local_vocab
+                tok - offset for tok in stop_ids if offset <= tok < offset + local_vocab
             ]
             for row in range(starts[req_idx], starts[req_idx] + n_mask):
                 rows.extend([row] * len(local_stop_ids))
@@ -379,12 +435,12 @@ def install_target_localreduce() -> bool:
     if os.getenv("HUST_ISSUE18_TARGET_GREEDY_LOCALREDUCE", "0") != "1":
         return False
 
+    from vllm.distributed.parallel_state import get_tp_group
+    from vllm.v1.sample.logits_processor.builtin import MinTokensLogitsProcessor
     from vllm_ascend.sample import rejection_sampler as rejection_module
     from vllm_ascend.sample import sampler as sampler_module
     from vllm_ascend.utils import lmhead_tp_enable
     from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
-    from vllm.v1.sample.logits_processor.builtin import MinTokensLogitsProcessor
-    from vllm.distributed.parallel_state import get_tp_group
 
     global _MIN_TOKENS_CLASS
     _MIN_TOKENS_CLASS = MinTokensLogitsProcessor
@@ -393,17 +449,25 @@ def install_target_localreduce() -> bool:
     original_load_model = NPUModelRunner.load_model
     if getattr(original_load_model, "_vspec_target_localreduce", False):
         return False
-    validate = os.getenv('HUST_ISSUE18_TARGET_GREEDY_LOCALREDUCE_VALIDATE') == '1'
+    validate = os.getenv("HUST_ISSUE18_TARGET_GREEDY_LOCALREDUCE_VALIDATE") == "1"
 
     original_sampler_greedy = sampler_module.AscendSampler.greedy_sample
     original_rejection_greedy = rejection_module.greedy_sample
     original_rejection_forward = rejection_module.AscendRejectionSampler.forward
 
     def sampler_greedy(logits):
-        return _packed_greedy(logits) if _LOCAL_TARGET_SAMPLING.get() else original_sampler_greedy(logits)
+        return (
+            _packed_greedy(logits)
+            if _LOCAL_TARGET_SAMPLING.get()
+            else original_sampler_greedy(logits)
+        )
 
     def rejection_greedy(logits):
-        return _packed_greedy(logits) if _LOCAL_TARGET_SAMPLING.get() else original_rejection_greedy(logits)
+        return (
+            _packed_greedy(logits)
+            if _LOCAL_TARGET_SAMPLING.get()
+            else original_rejection_greedy(logits)
+        )
 
     sampler_module.AscendSampler.greedy_sample = staticmethod(sampler_greedy)
     rejection_module.greedy_sample = rejection_greedy
@@ -411,15 +475,23 @@ def install_target_localreduce() -> bool:
     @wraps(original_rejection_forward)
     def unified_greedy_forward(self, metadata, draft_probs, logits, sampling_metadata):
         if not _LOCAL_TARGET_SAMPLING.get() or not rejection_module.HAS_TRITON:
-            return original_rejection_forward(self, metadata, draft_probs, logits, sampling_metadata)
-        if (not sampling_metadata.all_greedy or sampling_metadata.max_num_logprobs is not None
-                or self.synthetic_mode or draft_probs is not None):
-            return original_rejection_forward(self, metadata, draft_probs, logits, sampling_metadata)
+            return original_rejection_forward(
+                self, metadata, draft_probs, logits, sampling_metadata
+            )
+        if (
+            not sampling_metadata.all_greedy
+            or sampling_metadata.max_num_logprobs is not None
+            or self.synthetic_mode
+            or draft_probs is not None
+        ):
+            return original_rejection_forward(
+                self, metadata, draft_probs, logits, sampling_metadata
+            )
         processor = sampling_metadata.logitsprocs.non_argmax_invariant[0]
         rank, local_vocab = _LOCAL_TARGET_SHARD.get()
         mask = _combined_stop_mask(processor, metadata.num_draft_tokens, rank, local_vocab)
         if mask is not None:
-            value = getattr(processor, '_vspec_mask_value', None)
+            value = getattr(processor, "_vspec_mask_value", None)
             if value is None or value.dtype != logits.dtype:
                 value = processor.neg_inf_tensor.to(logits.dtype)
                 processor._vspec_mask_value = value
@@ -428,14 +500,33 @@ def install_target_localreduce() -> bool:
         # The native strict prefix-rejection kernel consumes those same IDs.
         winners = _packed_greedy(logits)
         target_ids = winners[metadata.target_logits_indices].contiguous()
-        bonus_ids = winners[metadata.bonus_logits_indices].unsqueeze(1).contiguous()
+        # The native rejection-kernel warmup contract uses int32 bonus IDs
+        # (SamplerOutput.sampled_token_ids), while argmax indices are int64.
+        # Keep that exact ABI so the sealed serving scope reuses the warmed
+        # Triton signature instead of attempting a runtime JIT specialization.
+        bonus_ids = winners[metadata.bonus_logits_indices]
+        if _FUSED_TARGET_VOTE_STATE is not None:
+            bonus_ids = bonus_ids.to(torch.int32)
+        bonus_ids = bonus_ids.unsqueeze(1).contiguous()
         n = len(metadata.num_draft_tokens)
-        output = torch.full((n, metadata.max_spec_len + 1), rejection_module.PLACEHOLDER_TOKEN_ID,
-                            dtype=torch.int32, device=logits.device)
+        output = torch.full(
+            (n, metadata.max_spec_len + 1),
+            rejection_module.PLACEHOLDER_TOKEN_ID,
+            dtype=torch.int32,
+            device=logits.device,
+        )
         grid, block = rejection_module.cal_grid_and_block_size(n)
         rejection_module.rejection_greedy_sample_with_triton(
-            output, metadata.num_draft_tokens, metadata.cu_num_draft_tokens,
-            metadata.draft_token_ids, target_ids, bonus_ids, None, metadata.max_spec_len, grid, block,
+            output,
+            metadata.num_draft_tokens,
+            metadata.cu_num_draft_tokens,
+            metadata.draft_token_ids,
+            target_ids,
+            bonus_ids,
+            None,
+            metadata.max_spec_len,
+            grid,
+            block,
         )
         return rejection_module.SamplerOutput(sampled_token_ids=output, logprobs_tensors=None)
 
@@ -462,14 +553,27 @@ def install_target_localreduce() -> bool:
         local_head = _target_local_head(model, tp_size) if model is not None else None
         static_eligible = local_head is not None and not lmhead_tp_enable()
         if _tp_vote_count(static_eligible) != (2,):
-            logger.warning(
-                "vSpec target local-reduce unavailable on at least one TP rank"
-            )
+            logger.warning("vSpec target local-reduce unavailable on at least one TP rank")
             return result
         assert local_head is not None
         _, local_vocab = local_head
         self._vspec_target_local_vocab = local_vocab
         self._vspec_target_tp_rank = get_tp_group().rank_in_group
+        if os.getenv("HUST_ISSUE18_TARGET_GREEDY_FUSED_VOTE", "0") == "1":
+            lm_head = model.language_model.lm_head
+            _prepare_fused_target_vote(
+                self._vspec_target_tp_rank,
+                local_vocab,
+                lm_head.weight.device,
+            )
+        if os.getenv("HUST_VSPEC_R11_COMPACT_DRAFT") == "1":
+            from .r11_compact_draft import install_compact_draft
+
+            install_compact_draft(self)
+        if os.getenv("HUST_VSPEC_R11_EXPERT_NZ") == "1":
+            from .r11_expert_layout import install_expert_layout
+
+            install_expert_layout(self)
         original_compute_logits = model.compute_logits
 
         @wraps(original_compute_logits)
@@ -479,11 +583,15 @@ def install_target_localreduce() -> bool:
             if _TARGET_EXECUTE_RUNNER.get() is not self:
                 return original_compute_logits(hidden_states, *logit_args, **logit_kwargs)
             if logit_args or logit_kwargs or not _plain_greedy_runner(self):
-                if not getattr(self, '_vspec_target_fallback_logged', False):
+                if not getattr(self, "_vspec_target_fallback_logged", False):
                     sm = self.input_batch.sampling_metadata
-                    print(f'[q35-target-fallback] pid={os.getpid()} n={self.input_batch.num_reqs} '
-                          f'output_id_lists={len(sm.output_token_ids)} greedy={sm.all_greedy} '
-                          f'logprobs={sm.max_num_logprobs} structured={self._vspec_target_structured}', flush=True)
+                    print(
+                        f"[q35-target-fallback] pid={os.getpid()} n={self.input_batch.num_reqs} "
+                        f"output_id_lists={len(sm.output_token_ids)} greedy={sm.all_greedy} "
+                        f"logprobs={sm.max_num_logprobs} "
+                        f"structured={self._vspec_target_structured}",
+                        flush=True,
+                    )
                     self._vspec_target_fallback_logged = True
                 return original_compute_logits(hidden_states, *logit_args, **logit_kwargs)
             local_logits = model.compute_logits_local(hidden_states)
@@ -497,15 +605,21 @@ def install_target_localreduce() -> bool:
                 and local_logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
             )
             if not local_valid:
-                raise RuntimeError(f'Unexpected Q35 target local-logit layout: '
-                                   f'shape={getattr(local_logits, "shape", None)} '
-                                   f'dtype={getattr(local_logits, "dtype", None)} '
-                                   f'local_vocab={local_vocab}')
+                raise RuntimeError(
+                    f"Unexpected Q35 target local-logit layout: "
+                    f"shape={getattr(local_logits, 'shape', None)} "
+                    f"dtype={getattr(local_logits, 'dtype', None)} "
+                    f"local_vocab={local_vocab}"
+                )
             self._vspec_target_localreduce_pending = True
             count = getattr(self, "_vspec_target_localreduce_count", 0) + 1
             self._vspec_target_localreduce_count = count
             if count in (1, 2, 128, 1024):
-                print(f'[q35-target-local] pid={os.getpid()} calls={count} rows={local_logits.shape[0]}', flush=True)
+                print(
+                    f"[q35-target-local] pid={os.getpid()} calls={count} "
+                    f"rows={local_logits.shape[0]}",
+                    flush=True,
+                )
             return local_logits
 
         model.compute_logits = compute_logits
@@ -535,9 +649,9 @@ def install_target_localreduce() -> bool:
             return original_sample(self, logits, spec_decode_metadata)
         snapshot = None
         if validate:
-            gamma = getattr(spec_decode_metadata, 'max_spec_len', 0)
+            gamma = getattr(spec_decode_metadata, "max_spec_len", 0)
             key = (logits.shape[0], gamma)
-            counts = getattr(self, '_vspec_target_parity_counts', None)
+            counts = getattr(self, "_vspec_target_parity_counts", None)
             if counts is None:
                 counts = self._vspec_target_parity_counts = {}
             counts[key] = counts.get(key, 0) + 1
@@ -557,8 +671,14 @@ def install_target_localreduce() -> bool:
         if snapshot is not None:
             full = _full_logits_from_local(self._vspec_target_localreduce_model, snapshot)
             native = original_sample(self, full, spec_decode_metadata)
-            assert torch.equal(result.sampled_token_ids, native.sampled_token_ids), 'Target greedy token parity'
-            print(f'[q35-target-parity] pid={os.getpid()} gamma={gamma} rows={key[0]} checks={counts[key]}', flush=True)
+            assert torch.equal(result.sampled_token_ids, native.sampled_token_ids), (
+                "Target greedy token parity"
+            )
+            print(
+                f"[q35-target-parity] pid={os.getpid()} gamma={gamma} "
+                f"rows={key[0]} checks={counts[key]}",
+                flush=True,
+            )
             return native
         return result
 
@@ -575,7 +695,8 @@ def install_target_localreduce() -> bool:
         local_logits = getattr(state, "logits", None)
         processor_list = getattr(
             getattr(getattr(self, "input_batch", None), "sampling_metadata", None),
-            "logitsprocs", None
+            "logitsprocs",
+            None,
         )
         processor_list = getattr(processor_list, "non_argmax_invariant", None)
         processor = (
@@ -596,7 +717,7 @@ def install_target_localreduce() -> bool:
         if not pending:
             return original_sample_tokens(self, grammar_output)
         if not local_layout:
-            raise RuntimeError('Pending Q35 local target logits lost their expected layout')
+            raise RuntimeError("Pending Q35 local target logits lost their expected layout")
         use_local = bool(
             pending
             and local_layout
@@ -625,6 +746,7 @@ def install_target_localreduce() -> bool:
     NPUModelRunner._sample = sample
     NPUModelRunner.sample_tokens = sample_tokens
     logger.warning(
-        "vSpec installed target greedy-local reduction: static TP vote, replicated CPU admission, packed argmax"
+        "vSpec installed target greedy-local reduction: static TP vote, "
+        "replicated CPU admission, packed argmax"
     )
     return True

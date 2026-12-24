@@ -6,6 +6,7 @@ import math
 from collections import deque
 from dataclasses import dataclass, field
 
+from .adjacent_trial import AdjacentTrial
 from .controller import ControllerDecision
 
 
@@ -40,7 +41,9 @@ class _ArmWindow:
         total_latency = sum(self.latency_ms)
         measured_reward = sum(self.useful_tokens) / total_latency if total_latency else 0.0
         if self.expected_tokens_per_request is not None and total_latency:
-            measured_reward = self.expected_tokens_per_request * sum(self.batch_sizes) / total_latency
+            measured_reward = (
+                self.expected_tokens_per_request * sum(self.batch_sizes) / total_latency
+            )
         if not self.prior_weight:
             return measured_reward
         if not self.total_observations:
@@ -110,6 +113,9 @@ class OnlineGammaController:
         candidate_batch_limits: dict[int, int] | None = None,
         boundary_frontier_probe_after_observations: int = 0,
         reward_normalization: bool = False,
+        measure_unseen_depths: bool = False,
+        local_depth_evidence: bool = False,
+        adjacent_window: int = 0,
     ) -> None:
         if not 0 <= min_gamma <= max_gamma:
             raise ValueError("min_gamma must be in [0, max_gamma]")
@@ -144,7 +150,9 @@ class OnlineGammaController:
         if boundary_frontier_probe_after_observations and (
             len(self.candidate_gammas) != 2 or self.candidate_gammas[0] != 4 or initial_gamma != 4
         ):
-            raise ValueError("boundary frontier probing requires two MTP candidates anchored at gamma4")
+            raise ValueError(
+                "boundary frontier probing requires two MTP candidates anchored at gamma4"
+            )
         batch_limits = dict(candidate_batch_limits or {})
         invalid_limits = set(batch_limits).difference(self.candidate_gammas)
         if invalid_limits:
@@ -158,9 +166,7 @@ class OnlineGammaController:
         self.min_gamma = min_gamma
         self.candidate_stride = candidate_stride
         self.candidate_batch_limits = batch_limits
-        self.boundary_frontier_probe_after_observations = (
-            boundary_frontier_probe_after_observations
-        )
+        self.boundary_frontier_probe_after_observations = boundary_frontier_probe_after_observations
         self._pending_boundary_probe: _PendingBoundaryProbe | None = None
         self._boundary_probe_used = False
         numeric_midpoint = (min_gamma + max_gamma + 1) // 2
@@ -182,6 +188,13 @@ class OnlineGammaController:
         self.inflight_warmup_padding = inflight_warmup_padding
         self.probe_shared_cost_units = probe_shared_cost_units
         self.reward_normalization = reward_normalization
+        self.local_depth_evidence = local_depth_evidence
+        self.adjacent_trial = (
+            AdjacentTrial(adjacent_window, hysteresis, candidate_stride)
+            if adjacent_window
+            else None
+        )
+        self.measure_unseen_depths = measure_unseen_depths
         self.model_probe_min_observations = window_size
         self.deferred_exploration_observations = (
             window_size * 8 if min_gamma == 0 and max_gamma - min_gamma >= 4 else 0
@@ -228,12 +241,19 @@ class OnlineGammaController:
         key = self.batch_bucket(batch_size)
         bucket = self._buckets.get(key)
         if bucket is None:
-            bucket = _BatchBucket()
+            bucket = _BatchBucket(
+                arms={gamma: _ArmWindow.create(self.window_size) for gamma in self.candidate_gammas}
+            )
             self._buckets[key] = bucket
-        for gamma in self.candidate_gammas:
-            bucket.arms.setdefault(gamma, _ArmWindow.create(self.window_size))
+        if self.measure_unseen_depths or self.adjacent_trial is not None:
+            # Keep observations local to the batch-size bucket during the
+            # measured sweep. A transferred prior is not a trial at this load.
+            return bucket
+        # In local-evidence mode bootstrap once. Reapplying the same
+        # neighbour on every observation overwrites the chosen local depth.
         should_refresh_seed = (
-            bucket.seeded_from_bucket is not None
+            not self.local_depth_evidence
+            and bucket.seeded_from_bucket is not None
             and not bucket.warmup_return_completed
             and len(bucket.launched_arms) < len(bucket.arms)
         )
@@ -248,11 +268,43 @@ class OnlineGammaController:
             )
         return bucket
 
+    def _seed_measured_depths(
+        self,
+        key: int,
+        bucket: _BatchBucket,
+    ) -> bool:
+        # Batch buckets are powers of two. Only transfer observations from
+        # the nearest fuller bucket, at the depth actually used there.
+        source_key = 2 * key
+        source = self._buckets.get(source_key)
+        if source is None:
+            return False
+        measured = [
+            depth
+            for depth, arm in source.arms.items()
+            if arm.observations >= max(2, self.warmup_samples)
+        ]
+        if not measured:
+            return False
+
+        for depth in measured:
+            local_arm = bucket.arms[depth]
+            if not local_arm.observations:
+                local_arm.prior_reward = source.arms[depth].mean_reward * key / source_key
+                local_arm.prior_weight = self.warmup_samples
+        bucket.seeded_from_bucket = source_key
+        bucket.bootstrap_target_gamma = self._preferred_measured_gamma(source, measured)
+        # A prior supplies a starting depth. Local launches and completed
+        # observations continue to determine which depths need a trial.
+        return True
+
     def _seed_bucket_from_online_neighbor(
         self,
         key: int,
         bucket: _BatchBucket,
     ) -> bool:
+        if self.local_depth_evidence:
+            return self._seed_measured_depths(key, bucket)
         candidates = [
             (candidate_key, candidate)
             for candidate_key, candidate in self._buckets.items()
@@ -336,8 +388,11 @@ class OnlineGammaController:
         ]
         return observed_positions[-1] if observed_positions else self.acceptance_rate
 
-    def _expected_useful_tokens(self, gamma: int) -> float:
-        continuation_rate = self._continuation_acceptance_rate()
+    def _expected_useful_tokens(
+        self, gamma: int, *, continuation_rate: float | None = None
+    ) -> float:
+        if continuation_rate is None:
+            continuation_rate = self._continuation_acceptance_rate()
         survival = 1.0
         useful_tokens = 1.0
         for position in range(gamma):
@@ -367,7 +422,16 @@ class OnlineGammaController:
         if anchor_reward <= 0:
             return 0.0
         anchor_tokens = self._expected_useful_tokens(anchor_gamma)
-        candidate_tokens = self._expected_useful_tokens(candidate_gamma)
+        continuation = None
+        if self.local_depth_evidence and candidate_gamma > anchor_gamma >= 2:
+            # The lifetime second-token count can lag a change of serving load.
+            # Extrapolate missing deeper positions only for this trial estimate.
+            tail = slice(anchor_gamma - 2, anchor_gamma)
+            if min(self.position_observations[:anchor_gamma]) >= self.model_probe_min_observations:
+                continuation = min(self.position_acceptance_rates[tail])
+        candidate_tokens = self._expected_useful_tokens(
+            candidate_gamma, continuation_rate=continuation
+        )
         # A serial speculative step has a shared Target component plus one
         # Draft unit per proposed token. The runtime supplies a method-specific
         # shared-cost estimate so a large Target does not make a one-token Draft
@@ -480,6 +544,8 @@ class OnlineGammaController:
             return
         arm = self._bucket(batch_size).arms[gamma]
         arm.record(useful_tokens, latency_ms, batch_size=batch_size)
+        if self.adjacent_trial is not None and self._step_requests == batch_size:
+            self.adjacent_trial.observe(batch_size, gamma, useful_tokens, latency_ms)
         self.latency_observations[gamma] += 1
         self._latency_sums[gamma] += latency_ms
         self.begin_step_feedback()
@@ -566,11 +632,16 @@ class OnlineGammaController:
                     "observations": arm.observations,
                     "prior_weight": arm.prior_weight,
                     "mean_reward": round(arm.mean_reward, 6),
-                    **({"raw_useful_tokens": sum(arm.useful_tokens),
-                        "raw_latency_ms": sum(arm.latency_ms),
-                        "observed_batch_sizes": sum(arm.batch_sizes),
-                        "expected_tokens_per_request": arm.expected_tokens_per_request}
-                       if self.reward_normalization else {}),
+                    **(
+                        {
+                            "raw_useful_tokens": sum(arm.useful_tokens),
+                            "raw_latency_ms": sum(arm.latency_ms),
+                            "observed_batch_sizes": sum(arm.batch_sizes),
+                            "expected_tokens_per_request": arm.expected_tokens_per_request,
+                        }
+                        if self.reward_normalization
+                        else {}
+                    ),
                 }
                 for gamma, arm in sorted(bucket.arms.items())
                 if arm.observations
@@ -605,6 +676,7 @@ class OnlineGammaController:
 
         return {
             **({"reward_normalization": True} if self.reward_normalization else {}),
+            **({"adjacent_trial": self.adjacent_trial.summary()} if self.adjacent_trial else {}),
             "candidate_gammas": list(self.candidate_gammas),
             "candidate_batch_limits": dict(sorted(self.candidate_batch_limits.items())),
             "boundary_frontier_probe_after_observations": (
@@ -684,6 +756,21 @@ class OnlineGammaController:
                 reason="batch_token_budget",
             )
 
+        if self.adjacent_trial is not None:
+            selected, reason = self.adjacent_trial.choose(batch_size, previous_gamma, feasible)
+            bucket = self._bucket(batch_size)
+            bucket.launched_arms.add(selected)
+            if selected != bucket.selected_gamma:
+                self._activate_bucket_gamma(bucket, selected)
+            self.current_gamma = selected
+            return self._decision(
+                selected,
+                previous_gamma,
+                bucket.arms[selected].mean_reward,
+                bucket.arms[previous_gamma].mean_reward,
+                "adjacent_" + reason,
+            )
+
         bucket_key = self.batch_bucket(batch_size)
         pending_probe = self._pending_boundary_probe
         if at_cohort_boundary and pending_probe is not None:
@@ -697,9 +784,7 @@ class OnlineGammaController:
                 )
             source = self._buckets[pending_probe.source_bucket_key]
             probe_gamma = pending_probe.gamma
-            measured_probe = (
-                source.arms[probe_gamma].observations >= self.warmup_samples
-            )
+            measured_probe = source.arms[probe_gamma].observations >= self.warmup_samples
             preferred = (
                 self._preferred_measured_gamma(source, [self.anchor_gamma, probe_gamma])
                 if measured_probe
@@ -864,8 +949,7 @@ class OnlineGammaController:
         # This changes *when* the next choice is eligible, not the chosen
         # width of any in-flight cohort.
         observed_since_selection = (
-            bucket.arms[previous_gamma].observations
-            - bucket.selected_at_observations
+            bucket.arms[previous_gamma].observations - bucket.selected_at_observations
         )
         if max(bucket.scheduled_since_selection, observed_since_selection) < required_window:
             bucket.scheduled_since_selection += 1
@@ -986,7 +1070,7 @@ class OnlineGammaController:
                 previous_goodput,
                 "online_ucb_boundary_probe",
             )
-        if unlaunched and self.initial_gamma is not None:
+        if unlaunched and self.initial_gamma is not None and not self.measure_unseen_depths:
             measured = [
                 gamma
                 for gamma in feasible
@@ -1069,7 +1153,12 @@ class OnlineGammaController:
                             boundary,
                             target,
                         )
-                        if modeled_reward > best_reward * (1 + required_probe_gain):
+                        # An unmeasured deeper arm only needs to justify a trial.
+                        # Use measured rewards and normal hysteresis for retention.
+                        probe_margin = required_probe_gain
+                        if self.local_depth_evidence and target > boundary:
+                            probe_margin = self.exploration
+                        if modeled_reward > best_reward * (1 + probe_margin):
                             supported.append(target)
                 if supported:
                     # A farther arm becomes eligible only through a measured

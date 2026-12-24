@@ -26,6 +26,7 @@ PROJECT_NAME = "vllm-hust-vspec"
 WHEEL_NAME = "vllm_hust_vspec"
 HOST_VERSION_RANGE = ">=0.17.2rc1.dev5871,<0.26"
 REQUIRED_TOOLS = {
+    "vllm-hust-vspec-serve-r11": "vllm_hust_vspec.r11.serve:main",
     "vllm-hust-vspec-install-runtime": "vllm_hust_vspec.runtime_installer:main",
     "vllm-hust-vspec-prepare-backend": "vllm_hust_vspec.backend_bundle:main",
     "vllm-hust-vspec-build-operator": "vllm_hust_vspec.native_operator_build:main",
@@ -42,6 +43,17 @@ REQUIRED_TOOLS = {
     "vllm-hust-vspec-validate-fia-host": "vllm_hust_vspec.validate_fia_host:main",
     "vllm-hust-vspec-validate-two-bank": "vllm_hust_vspec.validate_two_bank:main",
     "vllm-hust-vspec-validate-inplace-head": "vllm_hust_vspec.validate_inplace_head:main",
+}
+R11_PAYLOAD = {
+    "r11/__init__.py",
+    "r11/serve.py",
+    "r11/overlay.py",
+    "r11/patches/betterscale.patch",
+    "r11/patches/correction.patch",
+    "r11/patches/microflow.patch",
+    "adaptive/adjacent_trial.py",
+    "backends/r11_compact_draft.py",
+    "backends/r11_expert_layout.py",
 }
 REQUIRED_VENDOR = {
     "_vendor/ascend_hust/build-python.patch",
@@ -111,8 +123,8 @@ def verify_source() -> str:
     )
     for name, entry in REQUIRED_TOOLS.items():
         require(scripts.get(name) == entry, f"missing or incorrect release tool: {name}")
-    for asset in REQUIRED_VENDOR:
-        require((PACKAGE / asset).is_file(), f"required vendor source missing: {asset}")
+    for asset in REQUIRED_VENDOR | R11_PAYLOAD:
+        require((PACKAGE / asset).is_file(), f"required runtime source missing: {asset}")
     require((ROOT / "docs/v0.15.1-reproduction.md").is_file(), "reproduction guide is missing")
     for relative in (
         "evaluation/evaluation_endpoint.py",
@@ -222,6 +234,7 @@ def verify_wheel(path: Path, version: str) -> None:
     with zipfile.ZipFile(path) as archive:
         names = set(archive.namelist())
         required.update(vendor_payload())
+        required.update(f"vllm_hust_vspec/{path}" for path in R11_PAYLOAD)
         require(required <= names, f"wheel is missing {sorted(required - names)}")
         require(
             f"vllm_hust_vspec/{MANIFEST_NAME}" not in names,
@@ -306,6 +319,7 @@ def verify_sdist(path: Path, version: str) -> None:
     with tarfile.open(path, "r:gz") as archive:
         names = set(archive.getnames())
         required.update({f"{prefix}/src/{asset}" for asset in vendor_payload()})
+        required.update(f"{prefix}/src/vllm_hust_vspec/{path}" for path in R11_PAYLOAD)
         require(required <= names, f"sdist is missing {sorted(required - names)}")
         installer = archive.extractfile(f"{prefix}/install.sh")
         require(
