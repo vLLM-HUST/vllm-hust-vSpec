@@ -46,6 +46,7 @@ REQUIRED_TOOLS = {
 }
 R11_PAYLOAD = {
     "r11/__init__.py",
+    "r11/aot.py",
     "r11/serve.py",
     "r11/shutdown.py",
     "r11/overlay.py",

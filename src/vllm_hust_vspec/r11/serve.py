@@ -16,6 +16,10 @@ RELEASE = "full-answer-b1-20261126-r11"
 # This recipe applies only to the explicit r11 command. Ordinary vLLM
 # launches keep their own configuration, including the default refill policy.
 RECIPE = {
+    # npugraph_ex cannot serialize standalone AOTAutograd binaries. Keep
+    # vLLM's FX AOT cache and let Ascend compile/load the device graphs.
+    "VLLM_USE_MEGA_AOT_ARTIFACT": "0",
+    "HUST_VSPEC_R11_FX_CACHE": "1",
     "HUST_VSPEC_ENABLED": "1",
     "HUST_VSPEC_METHOD": "mtp",
     "HUST_VSPEC_ADAPTIVE_SPECULATION": "1",
