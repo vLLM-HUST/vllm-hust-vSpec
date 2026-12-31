@@ -19,9 +19,9 @@ from vllm.model_executor.models.qwen2 import (
     Qwen2DecoderLayer as BaseQwen2DecoderLayer,
 )
 from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
+from vllm.model_executor.models.qwen2 import Qwen2Model as BaseQwen2Model
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
-    WeightsMapper,
     get_draft_quant_config,
     maybe_prefix,
     process_eagle_weight,
@@ -64,15 +64,8 @@ class Qwen2EagleDecoderLayer(BaseQwen2DecoderLayer):
     }
 )
 class Qwen2Model(nn.Module):
-    hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_stacked={
-            ".q_proj": (".qkv_proj", "q"),
-            ".k_proj": (".qkv_proj", "k"),
-            ".v_proj": (".qkv_proj", "v"),
-            ".gate_proj": (".gate_up_proj", 0),
-            ".up_proj": (".gate_up_proj", 1),
-        }
-    )
+    # Older vLLM hosts handle stacked projections inside Qwen2Model.load_weights.
+    hf_to_vllm_mapper = getattr(BaseQwen2Model, "hf_to_vllm_mapper", None)
 
     def __init__(
         self,
@@ -134,6 +127,8 @@ class Qwen2Model(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         _zero_optional_attention_biases(self)
+        if self.hf_to_vllm_mapper is None:
+            return BaseQwen2Model.load_weights(self, weights)
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
