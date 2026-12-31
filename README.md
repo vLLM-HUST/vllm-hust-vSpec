@@ -4,7 +4,7 @@
 
 ### r11 双卡运行
 
-[三套数据集的复现说明和脚本](examples/r11/README.md)涵盖环境准备、原生 MTP 对照、vSpec 自适应运行和独立评分。请分别查看[安装短测与配对长测记录](https://github.com/vLLM-HUST/vllm-hust-vSpec/tree/30dbeff01197d900dd7cd9bb6d3e434fdf41215d/vSpec0.15.3.post1-result)中的安装包版本、题单范围及已知限制。
+[三套数据集的复现说明和脚本](examples/r11/README.md)涵盖环境准备、原生 MTP 对照、vSpec 自适应运行和独立评分。请查看[安装短测与配对长测记录](https://github.com/vLLM-HUST/vllm-hust-vSpec/tree/eeb8d247d54fbdc4c6a191c981b45e6a7bebb3d6/vSpec0.15.3.post1-result)中的安装包版本、题单范围、两轮平均 TTFT 和 TPOT 及已知限制。
 
 使用已安装 `full-answer-b1-20261126-r11` 的 Python 环境，准备系统命令 `patch`、兼容的 Ascend 驱动与 CANN、模型权重和两张可用 NPU。用该环境安装本地 wheel。以下命令会校验 SDK 和适配文件，并在新的输出目录中生成启动配置。每次调用请使用独立的输出目录。
 
