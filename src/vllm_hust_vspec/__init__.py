@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from ._version import __version__
 from .config import PluginSettings
@@ -25,6 +26,10 @@ def register() -> None:
     from .patches import apply_patches
 
     applied = apply_patches(settings)
+    if os.getenv("HUST_VSPEC_R11_FX_CACHE") == "1":
+        from .r11 import aot
+
+        aot.install()
     logger.info(
         "Enabled vllm-hust-vSpec: method=%s, local_patch=%s, "
         "merged_full=%s, shared_tokenizer_padding=%s, max_num_seqs=%d, "

@@ -35,6 +35,7 @@ vspec_eval = "evaluation_endpoint:EvaluationEndpointPlugin"
 "org.vllm-hust.vspec-school028-argmax" = "vllm_hust_vspec.school028"
 
 [project.scripts]
+vllm-hust-vspec-serve-r11 = "vllm_hust_vspec.r11.serve:main"
 vllm-hust-vspec-install-runtime = "vllm_hust_vspec.runtime_installer:main"
 vllm-hust-vspec = "vllm_hust_vspec.cli:main"
 vllm-hust-vspec-doctor = "vllm_hust_vspec.compatibility:main"
@@ -64,6 +65,7 @@ version = {attr = "vllm_hust_vspec._version.__version__"}
 [tool.setuptools.package-data]
 vllm_hust_vspec = [
     "manifests/*.json",
+    "r11/patches/*.patch",
     "school028/*.json",
     "_vendor/ascend_hust/*.patch",
     "_vendor/ascend_hust/overlay/vllm_ascend/*/*.py",

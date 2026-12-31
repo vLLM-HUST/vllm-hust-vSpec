@@ -439,6 +439,23 @@ def _current_target_is_target_only(
     return proposal_gamma == 0
 
 
+def _scheduler_frame_has_prefill(scheduler_output: Any) -> bool:
+    """Distinguish prompt work from a genuine q1 decode-only frame.
+
+    A prefill carries no draft tokens too, so query width alone reports q1.
+    New requests identify the first prompt chunk directly; later prompt chunks
+    are identified by scheduling more than one non-draft token for a request.
+    """
+    if bool(scheduler_output.scheduled_new_reqs):
+        return True
+    scheduled = scheduler_output.num_scheduled_tokens
+    draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+    return any(
+        int(num_tokens) > 1 and not draft_tokens.get(request_id)
+        for request_id, num_tokens in scheduled.items()
+    )
+
+
 def _current_eagle_confidence_accept_enabled(
     current_query_width: int | None,
     proposal_gamma: int,
@@ -1244,15 +1261,18 @@ def _update_async_next_frame_gamma(
     scheduler: Any,
     scheduler_output: Any,
     gamma: int,
+    *,
+    scheduled_gamma: int | None = None,
 ) -> None:
     """Repair AsyncScheduler state after a post-schedule gamma decision."""
     scheduler_config = getattr(scheduler, "scheduler_config", None)
     if not getattr(scheduler_config, "async_scheduling", False):
         return
-    if gamma == int(getattr(scheduler, "num_spec_tokens", -1)):
-        # The native async scheduler already installed the configured-width
-        # placeholders. Replacing them here can race queued async frames even
-        # though the selected arm did not change.
+    if gamma == int(getattr(scheduler, "num_spec_tokens", -1)) and (
+        scheduled_gamma is None or scheduled_gamma == gamma
+    ):
+        # A live MTP switch back to the anchor can follow a frame scheduled
+        # at a different width. That frame installed its own placeholders.
         return
 
     current_placeholders = getattr(scheduler, "_spec_token_placeholders", None)
@@ -1374,6 +1394,14 @@ def _online_initial_gamma(
             from .even_round import initial_even_gamma_from_env
 
             return initial_even_gamma_from_env()
+        experimental = os.environ.get("HUST_VSPEC_R11_INITIAL_GAMMA")
+        if experimental is not None:
+            if experimental not in {"2", "4", "6", "8"}:
+                raise ValueError("Experimental r11 initial gamma must be 2, 4, 6, or 8")
+            initial = int(experimental)
+            if not min_gamma <= initial <= max_gamma:
+                raise ValueError("Experimental r11 initial gamma is outside candidates")
+            return initial
         # MTP2 rolls the two-layer head repeatedly. Gamma 4 is the measured
         # B16 knee while the configured even-width arms remain candidates.
         anchor = min(max_gamma, max(min_gamma, 4))
@@ -1694,10 +1722,22 @@ def _initialize_full_graph_runnables(
         return existing
 
     runnable = proposer._runnable
+    # The r11 Qwen3.5 host wraps the ACL graph in its wave-FIA publisher.
+    # Keep that publisher around every per-gamma graph and around the eager
+    # body; bypassing it would lose device-authoritative KV lengths.
+    wave_fia_wrapped = (
+        any(
+            getattr(base, "__module__", "") == "betterscale.models.qwen35.draft_fia"
+            for base in type(runnable).__mro__
+        )
+        and hasattr(runnable, "inner")
+        and hasattr(runnable, "frames")
+    )
+    graph_runnable = runnable.inner if wave_fia_wrapped else runnable
     if (
         not proposer.use_cuda_graph
-        or not isinstance(runnable, ACLGraphWrapper)
-        or runnable.runtime_mode != CUDAGraphMode.FULL
+        or not isinstance(graph_runnable, ACLGraphWrapper)
+        or graph_runnable.runtime_mode != CUDAGraphMode.FULL
     ):
         return None
 
@@ -1710,7 +1750,7 @@ def _initialize_full_graph_runnables(
         configured_gamma,
         graph_min_gamma,
     )
-    body = runnable.unwrap()
+    body = graph_runnable.unwrap()
     graph_max_gamma = min(
         configured_gamma,
         int(getattr(proposer, "_vspec_adaptive_graph_max_gamma", configured_gamma)),
@@ -1728,18 +1768,23 @@ def _initialize_full_graph_runnables(
     for gamma in reversed(candidate_gammas):
         if gamma == native_gamma:
             continue
-        runnables[gamma] = call_with_supported_kwargs(
+        additional_graph = call_with_supported_kwargs(
             ACLGraphWrapper,
             body,
             proposer.vllm_config,
             runtime_mode=CUDAGraphMode.FULL,
-            cudagraph_options=runnable.aclgraph_options,
-            use_eagle=runnable.use_eagle,
-            enable_enpu=runnable.enable_enpu,
+            cudagraph_options=graph_runnable.aclgraph_options,
+            use_eagle=graph_runnable.use_eagle,
+            enable_enpu=graph_runnable.enable_enpu,
             is_draft_model=True,
         )
+        runnables[gamma] = (
+            type(runnable)(proposer, additional_graph) if wave_fia_wrapped else additional_graph
+        )
     proposer._vspec_adaptive_full_graph_runnables = runnables
-    proposer._vspec_adaptive_full_graph_body = body
+    proposer._vspec_adaptive_full_graph_body = (
+        type(runnable)(proposer, body) if wave_fia_wrapped else body
+    )
     return runnables
 
 
@@ -2248,6 +2293,7 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
         and settings.adaptive_async
         and os.environ.get(runtime_switch_env, "0") != "1"
     )
+    r11_mtp = settings.method == "mtp" and os.environ.get("HUST_VSPEC_R11_ROW_CAP") == "1"
     draft_stopper = (
         EntropyDraftStopper(
             max_gamma=settings.adaptive_max_gamma,
@@ -2432,6 +2478,19 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
                     ),
                     window_size=settings.adaptive_online_window,
                     reward_normalization=settings.adaptive_online_reward_normalization,
+                    adjacent_window=(
+                        int(os.environ.get("HUST_VSPEC_R11_ADJACENT_WINDOW", "0"))
+                        if settings.method == "mtp" and not stateful_cohort_locked
+                        else 0
+                    ),
+                    local_depth_evidence=(
+                        settings.method == "mtp"
+                        and os.environ.get("HUST_VSPEC_R11_LOCAL_DEPTH_EVIDENCE") == "1"
+                    ),
+                    measure_unseen_depths=(
+                        settings.method == "mtp"
+                        and os.environ.get("HUST_VSPEC_R11_MEASURE_NEIGHBORS") == "1"
+                    ),
                     exploration=settings.adaptive_online_exploration,
                     warmup_samples=(settings.adaptive_online_warmup_samples),
                     warmup_return=(settings.adaptive_online_warmup_return),
@@ -2718,6 +2777,11 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
                 self,
                 scheduler_output,
                 decision.gamma,
+                scheduled_gamma=(
+                    schedule_gamma
+                    if r11_mtp and self._vspec_eagle3_async_runtime_switching
+                    else None
+                ),
             )
             self._vspec_adaptive_last_decision = decision
             if settings.adaptive_trace:
@@ -2752,6 +2816,20 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
             model_runner_output: Any,
         ) -> Any:
             controller = self._vspec_adaptive_controller
+            if r11_mtp and scheduler_output.num_scheduled_tokens:
+                # The frozen scheduler allocates per-request acceptance metrics
+                # when the request arrives, using the then-current gamma. A
+                # later adaptive width increase must grow that request-owned
+                # histogram before the frozen update records accepted tokens.
+                scheduled_gamma = int(scheduler_output.num_spec_tokens_to_schedule)
+                for request_id in scheduler_output.num_scheduled_tokens:
+                    request = self.requests.get(request_id)
+                    metrics = getattr(request, "spec_decode_metrics", None)
+                    if metrics is not None and scheduled_gamma > metrics.num_spec_tokens:
+                        metrics.histogram.extend(
+                            [0] * (scheduled_gamma + 1 - len(metrics.histogram))
+                        )
+                        metrics.num_spec_tokens = scheduled_gamma
             if settings.adaptive_policy == "online":
                 if hasattr(controller, "begin_verified_round"):
                     controller.begin_verified_round(self, scheduler_output)
@@ -3542,7 +3620,9 @@ def apply_adaptive_patches(settings: PluginSettings) -> bool:
             # the previous proposal, whose width is represented by the actual
             # query layout. In particular, the 0 -> 1 recovery frame is a q1
             # Target pass and must not replay a wider combined FULL graph.
-            self._vspec_adaptive_target_only_step = _current_target_is_target_only(
+            self._vspec_adaptive_target_only_step = (
+                not r11_mtp or not _scheduler_frame_has_prefill(scheduler_output)
+            ) and _current_target_is_target_only(
                 current_query_width,
                 runtime_gamma,
             )

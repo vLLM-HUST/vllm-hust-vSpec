@@ -1,0 +1,278 @@
+--- a/betterscale/live/llm/qwen35/state.py
++++ b/betterscale/live/llm/qwen35/state.py
+@@ -125,2 +125,2 @@
+-        if self.speculative_tokens not in (1, 2, 3, 4):
+-            raise ValueError("resident candidate capacity supports MTP1 through MTP4")
++        if self.speculative_tokens not in range(1, 9):
++            raise ValueError("experimental candidate capacity supports MTP1 through MTP8")
+--- a/betterscale/models/qwen35/__init__.py
++++ b/betterscale/models/qwen35/__init__.py
+@@ -34,0 +35 @@
++            | set(prefill_capture_sizes(requests, mtp_tokens=mtp_tokens))
+@@ -43 +44 @@
+-def prefill_capture_sizes():
++def prefill_capture_sizes(requests=16, *, mtp_tokens=None):
+@@ -45 +46,5 @@
+-
++    from .count_policy import MTP_TOKENS, spec_capacities
++
++    if mtp_tokens is None:
++        mtp_tokens = MTP_TOKENS
++    decode = set(spec_capacities(requests, width=mtp_tokens + 1))
+@@ -46,0 +52,6 @@
++    if 256 in decode:
++        # MTP6/8 can use 256 as a verification graph. Reserve 320 for
++        # mixed-prefill frames so a capacity key never changes graph roles.
++        sizes = (16, 32, 64, 128, 320, 512, 1024, 1536, 2048, 4096)
++    if set(sizes) & decode:
++        raise ValueError("Prefill and verification graph capacities overlap")
+@@ -54,2 +65,2 @@
+-    if type(mtp_tokens) is not int or mtp_tokens not in (1, 2, 3, 4):
+-        raise ValueError("Qwen35 supports MTP1 through MTP4")
++    if type(mtp_tokens) is not int or mtp_tokens not in range(1, 9):
++        raise ValueError("Experimental vSpec host supports MTP1 through MTP8")
+@@ -96 +107 @@
+-            or spec.num_speculative_tokens != 2
++            or spec.num_speculative_tokens not in (2, 8)
+@@ -146 +157 @@
+-        "native MTP1–4": spec is not None
++        "experimental MTP1–8": spec is not None
+@@ -149 +160 @@
+-        and spec.num_speculative_tokens in (1, 2, 3, 4)
++        and spec.num_speculative_tokens in range(1, 9)
+--- a/betterscale/models/qwen35/count_policy.py
++++ b/betterscale/models/qwen35/count_policy.py
+@@ -6 +6 @@
+-assert 0 <= MTP_TOKENS <= 4
++assert 0 <= MTP_TOKENS <= 8
+@@ -9 +9,7 @@
+-BINS = (3, 6, 12, 24, 40, 48, 80, 96, 108, 144, 180)
++# Keep MTP2/4/6/8 verification geometries below each mixed prefill key.
++# Otherwise the target skips the prefill key but the merged dispatcher
++# selects it, causing a steady decode batch to lose draft graph replay.
++# Extra verification keys bound padding at small and medium decode widths.
++VERIFY_BRIDGES = (9, 15, 21, 30, 36, 45, 50, 56, 63, 65, 70, 75, 84, 91, 112, 126, 135, 162, 210, 252, 288, 315)
++BINS = (3, 6, 12, 24, 40, 48, 80, 96, 108, 144, 180, 256, 324)
++EXTENDED_BINS = tuple(sorted(BINS + VERIFY_BRIDGES))
+@@ -15,2 +21,5 @@
+-    return tuple(n for n in BINS if n < requests * width) + (
+-        next(n for n in BINS if n >= requests * width),
++    # Only this adaptive profile uses the new keys. Preserve the original
++    # 24-seat MTP2 launch composition and every baseline profile.
++    bins = EXTENDED_BINS if (requests, width) == (36, 9) else BINS
++    return tuple(n for n in bins if n < requests * width) + (
++        next(n for n in bins if n >= requests * width),
+@@ -25 +34 @@
+-    assert 2 <= width <= 5 and 0 < len(lengths) <= requests
++    assert 2 <= width <= 9 and 0 < len(lengths) <= requests
+--- a/betterscale/models/qwen35/decode_kv.py
++++ b/betterscale/models/qwen35/decode_kv.py
+@@ -237 +237 @@
+-        assert ssm_state_indices.ndim == 2 and 2 <= ssm_state_indices.shape[1] <= 5
++        assert ssm_state_indices.ndim == 2 and 2 <= ssm_state_indices.shape[1] <= 9
+@@ -249 +249 @@
+-    BV = min(triton.next_power_of_2(V), 32 if speculative else 64)
++    BV = min(triton.next_power_of_2(V), 64)
+--- a/betterscale/models/qwen35/device_metadata.py
++++ b/betterscale/models/qwen35/device_metadata.py
+@@ -54,0 +55,2 @@
++        schedule = a[0] if a else kw['scheduler_output']
++        runner._bs_has_spec_decode = bool(schedule.scheduled_spec_decode_tokens)
+--- a/betterscale/models/qwen35/draft_fia.py
++++ b/betterscale/models/qwen35/draft_fia.py
+@@ -115,8 +115,6 @@
+-            if context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
+-                if (
+-                    getattr(self.proposer.runner, "_mtp_device_lengths", False)
+-                    and self.proposer.runner.input_batch.num_reqs
+-                ):
+-                    raise RuntimeError(
+-                        "Device-length MTP requires FULL draft execution"
+-                    )
++            device_length_eager = (
++                context.cudagraph_runtime_mode != CUDAGraphMode.FULL
++                and getattr(self.proposer.runner, "_mtp_device_lengths", False)
++                and self.proposer.runner.input_batch.num_reqs
++            )
++            if context.cudagraph_runtime_mode != CUDAGraphMode.FULL and not device_length_eager:
+@@ -152 +150,4 @@
+-                if any(entry["key"] not in self.frames for entry in entries.values()):
++                if (
++                    context.cudagraph_runtime_mode == CUDAGraphMode.FULL
++                    and any(entry["key"] not in self.frames for entry in entries.values())
++                ):
+@@ -162 +163,5 @@
+-                            "Missing draft FIA envelope outside disposable startup"
++                            "Missing draft FIA envelope outside disposable startup: "
++                            f"requested={tuple(entry['key'] for entry in entries.values())} "
++                            f"primed={tuple(self.frames)} "
++                            f"capturing={context.capturing} "
++                            f"live_requests={runner.input_batch.num_reqs}"
+@@ -169,0 +175,4 @@
++                # A runtime width transition runs one Draft frame eagerly.
++                # Keep the device-length FIA publication active, and let the
++                # FIA hook build an uncaptured frame for a new shape on its
++                # first eager call.  The frozen FULL capture path is unchanged.
+@@ -181 +190 @@
+-        assert proposer.method == "mtp" and 1 <= proposer.num_speculative_tokens <= 4
++        assert proposer.method == "mtp" and 1 <= proposer.num_speculative_tokens <= 8
+--- a/betterscale/models/qwen35/draft_output.py
++++ b/betterscale/models/qwen35/draft_output.py
+@@ -27,0 +28,4 @@
++        scheduled_width = kwargs.get(
++            "num_speculative_tokens",
++            args[0] if args else self.num_speculative_tokens,
++        )
+@@ -29 +33 @@
+-            original(self, *args, **kwargs), count, self.num_speculative_tokens
++            original(self, *args, **kwargs), count, int(scheduled_width)
+--- a/betterscale/models/qwen35/draft_sampling.py
++++ b/betterscale/models/qwen35/draft_sampling.py
+@@ -56 +56 @@
+-            or not 1 <= self.num_speculative_tokens <= 4
++            or not 1 <= self.num_speculative_tokens <= 8
+@@ -61 +61 @@
+-                "Request-bounded sampling is qualified only for serial MTP1–4"
++                "Request-bounded sampling is experimental for serial MTP1–8"
+--- a/betterscale/models/qwen35/fair_schedule.py
++++ b/betterscale/models/qwen35/fair_schedule.py
+@@ -11,0 +12 @@
++from types import FunctionType
+@@ -34,0 +36,30 @@
++    # vSpec wraps the pinned base schedule before this resident scheduler is
++    # instantiated.  Rebind only its known closure seam so the qualified
++    # round-robin schedule remains the delegate while vSpec keeps authority
++    # over adaptive gamma decisions.  Unknown wrappers still fail closed.
++    if (
++        getattr(native, "__module__", None) == "vllm_hust_vspec.adaptive.runtime"
++        and getattr(native, "__name__", None) == "adaptive_schedule"
++    ):
++        names = native.__code__.co_freevars
++        if names.count("original_schedule") != 1 or native.__closure__ is None:
++            raise ValueError("Unqualified vSpec adaptive schedule closure")
++        index = names.index("original_schedule")
++        qualified = bind(
++            native.__closure__[index].cell_contents,
++            balance_enabled=balance_enabled,
++        )
++
++        def cell(value):
++            return (lambda: value).__closure__[0]
++
++        closure = list(native.__closure__)
++        closure[index] = cell(qualified)
++        wrapped = FunctionType(
++            native.__code__, native.__globals__, native.__name__,
++            native.__defaults__, tuple(closure),
++        )
++        wrapped.__kwdefaults__ = native.__kwdefaults__
++        wrapped.__annotations__ = native.__annotations__
++        wrapped.__qualname__ = native.__qualname__
++        return wrapped
+--- a/betterscale/models/qwen35/input_reuse.py
++++ b/betterscale/models/qwen35/input_reuse.py
+@@ -26,0 +27,3 @@
++            # The r11 asynchronous row-map reuse is qualified only through
++            # gamma 4. Wider drafts use the pinned native input-preparation
++            # fallback until their device row-map lifetime is proven safe.
+@@ -47,7 +50,18 @@
+-    # Both maps were uploaded earlier by the pinned native _prepare_inputs.
+-    # Same input-preparation stream and its existing reuse fence; no new host slab.
+-    gather[(1,)](sampled, draft, runner.prev_positions.gpu,
+-                  runner.query_start_loc.gpu, runner.input_ids.gpu, n,
+-                  SAMPLE_STRIDE=sampled.stride(0), DRAFT_ROW=draft.stride(0),
+-                  DRAFT_COL=draft.stride(1), ROWS=triton.next_power_of_2(n),
+-                  COLS=triton.next_power_of_2(draft.shape[1] + 1), num_warps=4)
++    # A full, contiguous continuation has no dynamic GPU row or column map:
++    # current row i comes from previous row i and has a constant token span.
++    # Hand the native builder all partial, reordered, or newly arrived rows.
++    width, remainder = divmod(total, n)
++    previous = runner.input_batch.prev_req_id_to_index
++    if (remainder or width < 1 or width > draft.shape[1] + 1
++            or any(int(end) != (i + 1) * width
++                   or int(runner.prev_positions.np[i]) != i
++                   or previous.get(runner.input_batch.req_ids[i]) != i
++                   for i, end in enumerate(cu))):
++        return fallback(schedule, n, total, cu)
++    output = runner.input_ids.gpu[:total].view(n, width)
++    output[:, :1].copy_(sampled[:n, :1])
++    if width > 1:
++        output[:, 1:].copy_(draft[:n, :width - 1])
++    if not getattr(runner, '_r11_uniform_inputs_logged', False):
++        print(f'[r11-uniform-inputs] requests={n} width={width} dtype={output.dtype}', flush=True)
++        runner._r11_uniform_inputs_logged = True
+@@ -57,34 +71,2 @@
+-    """Compile the finite row/dtype family using private, disposable buffers.
+-
+-    Native graph warmup does not exercise asynchronous continuation input reuse.
+-    Strides are runtime data: shrinking/reordered batches must not create new
+-    specializations after readiness. Never write the runner's captured buffers.
+-    """
+-    if not getattr(runner, '_bs_reuse_input_maps', False):
+-        return 0
+-    import torch
+-
+-    capacity = runner.scheduler_config.max_num_seqs
+-    if capacity < 1:
+-        raise ValueError('Input-reuse warmup requires positive sequence capacity')
+-    k = runner.vllm_config.speculative_config.num_speculative_tokens
+-    if k not in (1, 2, 3, 4):
+-        raise ValueError("Input-reuse warmup requires MTP1 through MTP4")
+-    rows = 1
+-    variants = 0
+-    while rows < 2 * triton.next_power_of_2(capacity):
+-        previous = torch.arange(rows, device=runner.device, dtype=torch.int64)
+-        cu = torch.arange(rows + 1, device=runner.device, dtype=torch.int32) * (k + 1)
+-        output = torch.empty(rows * (k + 1), device=runner.device, dtype=torch.int32)
+-        for sample_dtype in (torch.int32, torch.int64):
+-            sampled = torch.zeros((rows, 1), device=runner.device, dtype=sample_dtype)
+-            for draft_dtype in (torch.int32, torch.int64):
+-                draft = torch.zeros((rows, k), device=runner.device, dtype=draft_dtype)
+-                gather[(1,)](sampled, draft, previous, cu, output, rows,
+-                             SAMPLE_STRIDE=sampled.stride(0), DRAFT_ROW=draft.stride(0),
+-                             DRAFT_COL=draft.stride(1), ROWS=rows,
+-                             COLS=triton.next_power_of_2(k + 1), num_warps=4)
+-                variants += 1
+-        rows *= 2
+-    torch.npu.synchronize()
+-    return variants
++    """Input copies and the native fallback use existing framework operators."""
++    return 0
+--- a/betterscale/models/qwen35/integration.py
++++ b/betterscale/models/qwen35/integration.py
+@@ -28,0 +29 @@
++    global PREFILLS
+@@ -35,0 +37,3 @@
++    PREFILLS = prefill_capture_sizes(
++        requests, mtp_tokens=config.speculative_config.num_speculative_tokens
++    )
+@@ -86 +90,8 @@
+-        verify = bool((computed >= prompts).all()) and max(scheduled) <= WIDTH
++        # Async admission can contain a new prefill beside continuing drafts.
++        # Prompt counters alone do not prove that every row has draft tokens;
++        # selecting the verification-only graph for such a frame is invalid.
++        draft_roles = runner.num_decode_draft_tokens.np[:num_reqs] >= 0
++        verify = (bool(getattr(runner, "_bs_has_spec_decode", False))
++                  and bool(draft_roles.all())
++                  and bool((computed >= prompts).all())
++                  and max(scheduled) <= WIDTH)
+--- a/betterscale/models/qwen35/seat_scheduler.py
++++ b/betterscale/models/qwen35/seat_scheduler.py
+@@ -272 +272 @@
+-        return StateSchedule(
++        result = StateSchedule(
+@@ -286,0 +287,6 @@
++        # The adaptive scheduler decorates its output with decision metadata.
++        # Preserve it when the resident scheduler adds leases and cache actions.
++        for name, value in vars(output).items():
++            if name.startswith("vspec_"):
++                setattr(result, name, value)
++        return result
+--- a/betterscale/models/qwen35/small_fish_runtime.py
++++ b/betterscale/models/qwen35/small_fish_runtime.py
+@@ -23 +23 @@
+-        or not 1 <= proposer.num_speculative_tokens <= 4
++        or not 1 <= proposer.num_speculative_tokens <= 8
+@@ -34 +34 @@
+-            "Draft-only greedy requires the admitted BF16 Qwen35MoE TP2/MTP1–4 route"
++            "Draft-only greedy requires the experimental BF16 Qwen35MoE TP2/MTP1–8 route"

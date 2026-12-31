@@ -1,8 +1,29 @@
 # vllm-hust-vSpec
 
-当前版本为 `0.15.3`。Qwen3.5 实验路径随插件提供后端补丁、算子源码及安装/验证入口；目标机器仍须准备兼容的驱动、CANN、Python 栈、模型、数据集和两张可用 NPU。单独执行 `pip install` 不会编译设备算子。完整安装步骤见[复现准备指南](docs/v0.15.1-reproduction.md)，其中底层依赖要求也适用于当前版本；安装包不包含模型、数据集或已针对其他机器编译的缓存。
+当前源码版本为 `0.15.3.post1`。在 `0.15.3` 的基础上，新增面向 Qwen3.5-35B-A3B 的 r11 双卡实验入口。控制器根据每轮实际提交的词元数和耗时，在 2、4、6、8 步之间调整推测深度。r11 路径从 6 步起始，短暂试用相邻档位，并在两张卡的执行状态一致时切换。
 
-相比 `0.15.2.post1`，此版本针对自适应路径的正确率下降调整运行时状态：MTP 默认逐个补入等待请求，显式配置的补位批量仍生效；GDN 在无 draft 的解码步保留必要的投机历史，固定深度不再启用仅供动态切档使用的 prefix bridge。多数据集配对入口允许动态臂按需预编译 `70`、`70,98` 或 `14,70`，不减少解码图捕获尺寸。仓库保留[冻结题单评测入口](examples/issue18_frozen56/README.md)和[多数据集配对入口](examples/qwen35_three_datasets/README.md)；实测结果与收据应单独保存在 benchmark 仓库，不纳入插件源码包。
+### r11 双卡运行
+
+[三套数据集的复现说明和脚本](examples/r11/README.md)涵盖环境准备、原生 MTP 对照、vSpec 自适应运行和独立评分。请查看[安装短测与配对长测记录](https://github.com/vLLM-HUST/vllm-hust-vSpec/tree/eeb8d247d54fbdc4c6a191c981b45e6a7bebb3d6/vSpec0.15.3.post1-result)中的安装包版本、题单范围、两轮平均 TTFT 和 TPOT 及已知限制。
+
+使用已安装 `full-answer-b1-20261126-r11` 的 Python 环境，准备系统命令 `patch`、兼容的 Ascend 驱动与 CANN、模型权重和两张可用 NPU。用该环境安装本地 wheel。以下命令会校验 SDK 和适配文件，并在新的输出目录中生成启动配置。每次调用请使用独立的输出目录。
+
+```bash
+# VENV 指向安装 r11 时使用的虚拟环境，SDK 指向包含 deployment.json 的目录。
+"$VENV/bin/python" -m pip install --no-deps dist/vllm_hust_vspec-0.15.3.post1-py3-none-any.whl
+"$VENV/bin/vllm-hust-vspec-serve-r11" \
+  --deployment "$SDK" --model "$MODEL" --out "$OUT" --cache "$CACHE" \
+  --physical-devices "$PHYSICAL_DEVICES" --devices "$LOGICAL_DEVICES" \
+  --runtime-storage output --port 18313 --dry-run
+```
+
+从 `npu-smi info -m` 核对物理卡号与容器内逻辑卡号，按对应顺序分别填入两个逗号分隔的列表。正式启动时更换 `OUT` 并去掉 `--dry-run`。确认两个计算进程都记录了 `score_pairs=49 parity=True`，有请求后查看 `Online Adaptive summary` 中的各档选择次数与切换次数。该入口使用独立适配目录，保留原 SDK 文件和常规 Extension Manager 的宿主版本范围。
+
+### 常规插件安装
+
+Qwen2 和 Qwen2.5 EAGLE 按宿主版本使用对应的权重加载接口，兼容在模型内部处理合并权重分片的旧版 vLLM。
+
+Qwen3.5 实验路径随插件提供后端补丁、算子源码及安装验证入口。单独执行 `pip install` 不会编译设备算子。完整步骤见[复现准备指南](docs/v0.15.1-reproduction.md)。模型和数据集需另行取得，编译缓存应在目标机器生成。仓库保留[冻结题单评测入口](examples/issue18_frozen56/README.md)和[多数据集配对入口](examples/qwen35_three_datasets/README.md)。正式评测数据与收据归档到 [benchmark 仓库](https://github.com/vLLM-HUST/llm-workloads-and-benchmarks)。
 
 完整安装入口 `./install.sh` 会在目标机器构建并安装匹配后端和所需算子、完成本机验证，并在私有目录生成 `runtime.env`。安装失败或证明路径缺失时，不应启用相应实验性功能。默认关闭的 `HUST_ISSUE18_Q35_NATIVE_CONV_TILE` direct-stride 实验不在该复现路径内。后端源码准备命令 `vllm-hust-vspec-prepare-backend` 只生成打补丁的源码副本，**不会**自行编译安装。底层源码版本和完整要求见[复现准备指南](docs/v0.15.1-reproduction.md)。
 
@@ -216,7 +237,7 @@ Qwen3.5 MTP2 只需要 `Qwen/Qwen3.5-35B-A3B`，MTP head 已包含在 target che
 ```bash
 python -m pip install \
   "vllm-hust-ext @ git+https://github.com/vLLM-HUST/extension-manager.git@main"
-python -m pip install /path/to/vllm_hust_vspec-0.15.3-py3-none-any.whl
+python -m pip install /path/to/vllm_hust_vspec-0.15.3.post1-py3-none-any.whl
 vllm-hust-ext extension inspect org.vllm-hust.vspec
 ```
 
@@ -324,10 +345,10 @@ vLLM-Ascend、CANN、模型、KV 数据、NPU 驱动或共享服务。可使用
 
 ```bash
 # 发布到 PyPI 后按版本升级
-./manage.sh upgrade --version 0.15.3 --enable
+./manage.sh upgrade --version 0.15.3.post1 --enable
 
 # 本地 wheel 升级或回退
-./manage.sh upgrade --wheel dist/vllm_hust_vspec-0.15.3-py3-none-any.whl
+./manage.sh upgrade --wheel dist/vllm_hust_vspec-0.15.3.post1-py3-none-any.whl
 ./manage.sh rollback --wheel dist/vllm_hust_vspec-0.12.1-py3-none-any.whl --enable
 ```
 
@@ -351,12 +372,12 @@ check。它们不会停止现有 vLLM 进程，必须重启服务才能加载新
 当前版本的两个产物，并校验 Manifest、entry points、METADATA、RECORD、sdist 管理
 脚本和 SHA256。
 
-正式发布由匹配源码版本的 Git tag（例如 `v0.15.3`）触发 `.github/workflows/release.yml`。手工发布
+正式发布由匹配源码版本的 Git tag（例如 `v0.15.3.post1`）触发 `.github/workflows/release.yml`。手工发布
 要求干净 Git 工作树、PyPI Token 和精确版本二次确认：
 
 ```bash
 export UV_PUBLISH_TOKEN='<PyPI project token>'
-export VSPEC_RELEASE_CONFIRM=0.15.3
+export VSPEC_RELEASE_CONFIRM=0.15.3.post1
 ./release.sh publish
 unset UV_PUBLISH_TOKEN VSPEC_RELEASE_CONFIRM
 ```
