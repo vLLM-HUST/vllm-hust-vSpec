@@ -1,10 +1,34 @@
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from vllm_hust_vspec.r11 import overlay, serve
+
+
+@pytest.mark.parametrize(("provided", "expected"), [(None, "40"), ("17", "17")])
+def test_r11_worker_shutdown_grace(monkeypatch, tmp_path, provided, expected):
+    key = "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"
+
+    def make_env():
+        env = {"PYTHONPATH": "", "VLLM_PLUGINS": "ascend"}
+        if provided is not None:
+            env[key] = provided
+        return env
+
+    engine = SimpleNamespace(environment=make_env)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    for name, module in {
+        "engine_entry": engine,
+        "launch_corrected_timing": SimpleNamespace(prepare=None),
+        "runtime_geometry": SimpleNamespace(apply=None),
+        "serve_frozen": SimpleNamespace(main=lambda argv: engine.environment()[key]),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    assert serve._serve(tmp_path, tmp_path / "mods", []) == expected
+    assert engine.environment is make_env
 
 
 def test_wheel_supplies_exact_adapter_patches():

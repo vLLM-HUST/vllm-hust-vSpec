@@ -47,6 +47,7 @@ REQUIRED_TOOLS = {
 R11_PAYLOAD = {
     "r11/__init__.py",
     "r11/serve.py",
+    "r11/shutdown.py",
     "r11/overlay.py",
     "r11/patches/betterscale.patch",
     "r11/patches/correction.patch",

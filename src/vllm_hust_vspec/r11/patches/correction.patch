@@ -54,6 +54,17 @@
 @@ -41 +49 @@
 -    policy=dict(enabled=True,policy='selected-position-second-draft-length/v1',calls=0,failed=False)
 +    policy=dict(enabled=True,policy='selected-position-multi-draft-length/batched',calls=0,failed=False)
+--- a/correction/corrected_service_entry.py
++++ b/correction/corrected_service_entry.py
+@@ -68 +68,7 @@
+-    serve_main()
++    if os.environ.get("HUST_VSPEC_ENABLED") != "1":
++        return serve_main()
++    from vllm.v1.engine.async_llm import AsyncLLM
++    from vllm.v1.engine.core_client import BackgroundResources
++    from vllm_hust_vspec.r11.shutdown import ordered_shutdown
++    with ordered_shutdown(AsyncLLM, BackgroundResources):
++        serve_main()
 --- a/correction/corrected_serving_runtime.py
 +++ b/correction/corrected_serving_runtime.py
 @@ -90 +90 @@

@@ -101,6 +101,9 @@ def _serve(sdk: Path, mods: Path, argv: list[str]) -> int:
     def environment(*args, **kwargs):
         env = make_env(*args, **kwargs)
         env.update(RECIPE)
+        # Allow TP ranks to release Ascend resources inside r11's 60s drain
+        # budget. The executor still escalates if a worker actually hangs.
+        env.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "40")
         env["PYTHONPATH"] = str(mods) + os.pathsep + env["PYTHONPATH"]
         env["VLLM_PLUGINS"] += ",vspec"
         env["HUST_VSPEC_CAUSAL_CONV_SOURCE"] = str(
