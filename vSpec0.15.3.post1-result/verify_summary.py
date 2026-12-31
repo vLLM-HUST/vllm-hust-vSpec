@@ -1,4 +1,4 @@
-"""Recompute output-token rates and check the redacted round summaries offline."""
+"""Recompute throughput and two-round mean TTFT and TPOT from the redacted summaries."""
 
 import hashlib
 import json
@@ -20,6 +20,7 @@ def recompute(data):
     require(len({row["receipt_sha256"] for row in rows}) == 33, "Repeated receipts")
     for dataset, plan in data["datasets"].items():
         rates = {}
+        latency = {"ttft": {}, "tpot": {}}
         summary = data["full_summary"][dataset]
         for stage in ("short", "full"):
             n = plan[stage + "_cases"]
@@ -66,6 +67,14 @@ def recompute(data):
                             "Score out of range",
                         )
                 if stage == "full":
+                    if method in ("MTP4", "vSpec"):
+                        for metric, means in latency.items():
+                            values = [r[f"{metric}_mean_ms"] for r in group]
+                            require(
+                                all(math.isfinite(t) and t > 0 for t in values),
+                                f"Invalid mean {metric.upper()}",
+                            )
+                            means[method] = sum(values) / len(values)
                     rates[method] = sum(r["tokens"] for r in group) / sum(
                         r["wall_s"] for r in group
                     )
@@ -77,6 +86,14 @@ def recompute(data):
                         "Pooled rate mismatch",
                     )
         print(dataset, f"vSpec {rates['vSpec']:.2f} token/s")
+        for metric, means in latency.items():
+            unit = "ms" if metric == "ttft" else "ms/token"
+            baseline = means["MTP4"]
+            delta = means["vSpec"] - baseline
+            print(
+                f"  Mean {metric.upper()} ({unit}): MTP4 {baseline:.2f}, "
+                f"vSpec {means['vSpec']:.2f}, change {delta:+.2f} ({delta / baseline:+.2%})"
+            )
         for method in METHODS[1:]:
             ratio = rates["vSpec"] / rates[method]
             require(
