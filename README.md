@@ -4,6 +4,8 @@
 
 ### r11 双卡运行
 
+[三套数据集的复现说明和脚本](examples/r11/README.md)涵盖环境准备、原生 MTP 对照、vSpec 自适应运行和独立评分。请分别查看[安装短测与配对长测记录](https://github.com/vLLM-HUST/vllm-hust-vSpec/tree/30dbeff01197d900dd7cd9bb6d3e434fdf41215d/vSpec0.15.3.post1-result)中的安装包版本、题单范围及已知限制。
+
 使用已安装 `full-answer-b1-20261126-r11` 的 Python 环境，准备系统命令 `patch`、兼容的 Ascend 驱动与 CANN、模型权重和两张可用 NPU。用该环境安装本地 wheel。以下命令会校验 SDK 和适配文件，并在新的输出目录中生成启动配置。每次调用请使用独立的输出目录。
 
 ```bash
@@ -19,7 +21,9 @@
 
 ### 常规插件安装
 
-Qwen3.5 实验路径随插件提供后端补丁、算子源码及安装验证入口。单独执行 `pip install` 不会编译设备算子。完整步骤见[复现准备指南](docs/v0.15.1-reproduction.md)。模型和数据集需另行取得，编译缓存应在目标机器生成。仓库保留[冻结题单评测入口](examples/issue18_frozen56/README.md)和[多数据集配对入口](examples/qwen35_three_datasets/README.md)。评测数据与收据单独存放于 [benchmark 仓库](https://github.com/vLLM-HUST/llm-workloads-and-benchmarks)。
+Qwen2 和 Qwen2.5 EAGLE 按宿主版本使用对应的权重加载接口，兼容在模型内部处理合并权重分片的旧版 vLLM。
+
+Qwen3.5 实验路径随插件提供后端补丁、算子源码及安装验证入口。单独执行 `pip install` 不会编译设备算子。完整步骤见[复现准备指南](docs/v0.15.1-reproduction.md)。模型和数据集需另行取得，编译缓存应在目标机器生成。仓库保留[冻结题单评测入口](examples/issue18_frozen56/README.md)和[多数据集配对入口](examples/qwen35_three_datasets/README.md)。正式评测数据与收据归档到 [benchmark 仓库](https://github.com/vLLM-HUST/llm-workloads-and-benchmarks)。
 
 完整安装入口 `./install.sh` 会在目标机器构建并安装匹配后端和所需算子、完成本机验证，并在私有目录生成 `runtime.env`。安装失败或证明路径缺失时，不应启用相应实验性功能。默认关闭的 `HUST_ISSUE18_Q35_NATIVE_CONV_TILE` direct-stride 实验不在该复现路径内。后端源码准备命令 `vllm-hust-vspec-prepare-backend` 只生成打补丁的源码副本，**不会**自行编译安装。底层源码版本和完整要求见[复现准备指南](docs/v0.15.1-reproduction.md)。
 
