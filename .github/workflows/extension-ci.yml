@@ -8,6 +8,7 @@ on:
 jobs:
   package:
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.11", "3.12"]
     runs-on: ubuntu-latest
@@ -20,7 +21,8 @@ jobs:
       - name: Install packaging tools and Extension Manager
         run: |
           python -m pip install build pytest "ruff==0.16.6"
-          python -m pip install "vllm-hust-ext @ git+https://github.com/vLLM-HUST/extension-manager.git@0061862102324a8ad2db59e154bc0f811bf4d4e2"
+          # Pin the public Extension Manager archive for credential-free PR checks.
+          python -m pip install "vllm-hust-ext @ git+https://github.com/intellistream/vllm-hust-ext-manager.git@4ce977b2787591245435350691e1f392ec4c82db"
       - name: Install vSpec
         run: python -m pip install --no-deps --editable .
       - name: Check source and static discovery
