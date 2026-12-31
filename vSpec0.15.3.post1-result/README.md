@@ -1,8 +1,10 @@
-# vSpec 0.15.3rc1 在 r11 上的三项复测
+# vSpec 0.15.3.post1 的 r11 测试结果
 
-实测版本为 [0.15.3rc1 · 0d595aa](https://github.com/vLLM-HUST/vllm-hust-vSpec/commit/0d595aa8425cb4b1d31ebc2762fee3f1d574ad65)。下表可作为 0.15.3.post1 的历史对照，尚未用 post1 安装包重跑这些长测。
+本目录汇总 MMLU-Pro、FrontierScience 和 HLE-Verified 的配对数据及安装验证。各项结果按实际运行的安装包区分。
 
-## 长测结果
+## 配对长测
+
+以下数据来自[原始测试提交](https://github.com/vLLM-HUST/vllm-hust-vSpec/commit/0d595aa8425cb4b1d31ebc2762fee3f1d574ad65)，安装包版本、SHA-256 和各轮收据摘要见 [results.json](results.json)。与 [post1 安装验证提交](https://github.com/vLLM-HUST/vllm-hust-vSpec/commit/c850fe86b1c28e3b0e764e5b6e7fe23d82387f41) 对照，插件目录下的 299 个文件仅版本号和扩展清单不同。长测没有在改版后的 wheel 上重跑。
 
 两张 Ascend 910B2 运行 Qwen3.5-35B-A3B，TP2、BF16。vSpec 从 6 步起始，在 2、4、6、8 步间自适应选择。对照为同卡原生 MTP 固定深度实验。r11 冻结版 B1 默认 MTP2，此处按实验深度调整了计算图。
 
