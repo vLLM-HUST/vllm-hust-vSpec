@@ -38,7 +38,9 @@ def _package_content(source: Path, relative: str, stale: bool) -> bytes:
     return content
 
 
-def _write_test_artifacts(dist_dir: Path, stale_artifact: str | None = None) -> None:
+def _write_test_artifacts(
+    dist_dir: Path, stale_artifact: str | None = None, *, omit: str | None = None
+) -> None:
     dist_dir.mkdir()
     package_files = _package_files()
     wheel = dist_dir / f"vllm_hust_vspec-{VERSION}-py3-none-any.whl"
@@ -69,11 +71,17 @@ def _write_test_artifacts(dist_dir: Path, stale_artifact: str | None = None) -> 
             "docs",
             "examples/qwen35_three_datasets",
             "examples/issue18_frozen56",
+            "examples/r11/README.md",
+            "examples/r11/evaluate.py",
+            "examples/r11/mmlu.py",
+            "examples/r11/native.py",
+            "examples/r11/native-depth.patch",
             "scripts/benchmark_qwen35_frontier_mtp2_gsm8k.sh",
             "scripts/verify_release.py",
             "scripts/verify_model_acceptance.py",
         ):
-            archive.add(ROOT / relative, arcname=f"{prefix}/{relative}")
+            if relative != omit:
+                archive.add(ROOT / relative, arcname=f"{prefix}/{relative}")
         for source in package_files:
             relative = source.relative_to(PACKAGE).as_posix()
             content = _package_content(source, relative, stale_artifact == "sdist")
@@ -169,3 +177,15 @@ def test_release_build_removes_uv_dist_gitignore(tmp_path: Path) -> None:
     )
 
     assert not (dist_dir / ".gitignore").exists()
+
+
+def test_release_rejects_missing_r11_comparison_patch(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    missing = "examples/r11/native-depth.patch"
+    _write_test_artifacts(dist_dir, omit=missing)
+
+    result = _verify_dist(dist_dir)
+
+    assert result.returncode != 0
+    assert "sdist is missing" in result.stderr
+    assert missing in result.stderr

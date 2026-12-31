@@ -1,0 +1,128 @@
+--- a/correction/causal_draft_lengths.py
++++ b/correction/causal_draft_lengths.py
+@@ -29,13 +29,6 @@
+-    selected = positions.index_select(0, indices.to(dtype=torch.int64))
+-    if len(buffers) == 2:
+-        lengths = (selected + 2).unsqueeze(0)
+-    else:
+-        offsets = getattr(proposer, "_mtp_causal_offsets", None)
+-        if offsets is None or offsets.device != selected.device or offsets.dtype != selected.dtype:
+-            offsets = torch.arange(2, 9, dtype=selected.dtype, device=selected.device)
+-            proposer._mtp_causal_offsets = offsets
+-        lengths = selected.unsqueeze(0) + offsets[:len(buffers) - 1, None]
+-    # Match the native out-of-context slot clamp for every step in one operation.
+-    lengths = torch.where(lengths > proposer.max_model_len, 1, lengths)
+-    for row, buffer in zip(lengths.unbind(0), buffers[1:]):
+-        buffer[:n].copy_(row)
++    selected=positions.index_select(0,indices.to(dtype=torch.int64))
++    for step_index, buffer in enumerate(buffers[1:],start=1):
++        lengths=selected+step_index+1
++        # Match the proposer's out-of-context position/slot clamp to position zero.
++        lengths=torch.where(lengths>proposer.max_model_len,torch.ones_like(lengths),lengths)
++        buffer[:n].copy_(lengths.to(dtype=buffer.dtype))
+@@ -49 +42 @@
+-    policy=dict(enabled=True,policy='selected-position-multi-draft-length/batched',calls=0,failed=False)
++    policy=dict(enabled=True,policy='selected-position-multi-draft-length/experimental-v2',calls=0,failed=False)
+--- a/betterscale/models/qwen35/count_policy.py
++++ b/betterscale/models/qwen35/count_policy.py
+@@ -9,5 +8,0 @@
+-# Keep MTP2/4/6/8 verification geometries below each mixed prefill key.
+-# Otherwise the target skips the prefill key but the merged dispatcher
+-# selects it, causing a steady decode batch to lose draft graph replay.
+-# Extra verification keys bound padding at small and medium decode widths.
+-VERIFY_BRIDGES = (9, 15, 21, 30, 36, 45, 50, 56, 63, 65, 70, 75, 84, 91, 112, 126, 135, 162, 210, 252, 288, 315)
+@@ -15 +9,0 @@
+-EXTENDED_BINS = tuple(sorted(BINS + VERIFY_BRIDGES))
+@@ -21,5 +15,2 @@
+-    # Only this adaptive profile uses the new keys. Preserve the original
+-    # 24-seat MTP2 launch composition and every baseline profile.
+-    bins = EXTENDED_BINS if (requests, width) == (36, 9) else BINS
+-    return tuple(n for n in bins if n < requests * width) + (
+-        next(n for n in bins if n >= requests * width),
++    return tuple(n for n in BINS if n < requests * width) + (
++        next(n for n in BINS if n >= requests * width),
+--- a/betterscale/models/qwen35/decode_kv.py
++++ b/betterscale/models/qwen35/decode_kv.py
+@@ -249 +249 @@
+-    BV = min(triton.next_power_of_2(V), 64)
++    BV = min(triton.next_power_of_2(V), 32 if speculative else 64)
+--- a/betterscale/models/qwen35/input_reuse.py
++++ b/betterscale/models/qwen35/input_reuse.py
+@@ -50,18 +50,7 @@
+-    # A full, contiguous continuation has no dynamic GPU row or column map:
+-    # current row i comes from previous row i and has a constant token span.
+-    # Hand the native builder all partial, reordered, or newly arrived rows.
+-    width, remainder = divmod(total, n)
+-    previous = runner.input_batch.prev_req_id_to_index
+-    if (remainder or width < 1 or width > draft.shape[1] + 1
+-            or any(int(end) != (i + 1) * width
+-                   or int(runner.prev_positions.np[i]) != i
+-                   or previous.get(runner.input_batch.req_ids[i]) != i
+-                   for i, end in enumerate(cu))):
+-        return fallback(schedule, n, total, cu)
+-    output = runner.input_ids.gpu[:total].view(n, width)
+-    output[:, :1].copy_(sampled[:n, :1])
+-    if width > 1:
+-        output[:, 1:].copy_(draft[:n, :width - 1])
+-    if not getattr(runner, '_r11_uniform_inputs_logged', False):
+-        print(f'[r11-uniform-inputs] requests={n} width={width} dtype={output.dtype}', flush=True)
+-        runner._r11_uniform_inputs_logged = True
++    # Both maps were uploaded earlier by the pinned native _prepare_inputs.
++    # Same input-preparation stream and its existing reuse fence; no new host slab.
++    gather[(1,)](sampled, draft, runner.prev_positions.gpu,
++                  runner.query_start_loc.gpu, runner.input_ids.gpu, n,
++                  SAMPLE_STRIDE=sampled.stride(0), DRAFT_ROW=draft.stride(0),
++                  DRAFT_COL=draft.stride(1), ROWS=triton.next_power_of_2(n),
++                  COLS=triton.next_power_of_2(draft.shape[1] + 1), num_warps=4)
+@@ -71,2 +60,39 @@
+-    """Input copies and the native fallback use existing framework operators."""
+-    return 0
++    """Compile the finite row/dtype family using private, disposable buffers.
++
++    Native graph warmup does not exercise asynchronous continuation input reuse.
++    Strides are runtime data: shrinking/reordered batches must not create new
++    specializations after readiness. Never write the runner's captured buffers.
++    """
++    if not getattr(runner, '_bs_reuse_input_maps', False):
++        return 0
++    import torch
++
++    capacity = runner.scheduler_config.max_num_seqs
++    if capacity < 1:
++        raise ValueError('Input-reuse warmup requires positive sequence capacity')
++    max_k = runner.vllm_config.speculative_config.num_speculative_tokens
++    if max_k not in range(1, 9):
++        raise ValueError("Experimental input-reuse warmup requires MTP1 through MTP8")
++    # Adaptive decoding can leave a narrower previous draft than the configured
++    # maximum. Triton specializes COLS, so cover every power-of-two column
++    # family before compilation is disabled for serving requests.
++    widths = sorted({min(max_k, width) for width in (1, 2, 4, 8)} | {max_k})
++    rows = 1
++    variants = 0
++    while rows < 2 * triton.next_power_of_2(capacity):
++        previous = torch.arange(rows, device=runner.device, dtype=torch.int64)
++        for width in widths:
++            cu = torch.arange(rows + 1, device=runner.device, dtype=torch.int32) * (width + 1)
++            output = torch.empty(rows * (width + 1), device=runner.device, dtype=torch.int32)
++            for sample_dtype in (torch.int32, torch.int64):
++                sampled = torch.zeros((rows, 1), device=runner.device, dtype=sample_dtype)
++                for draft_dtype in (torch.int32, torch.int64):
++                    draft = torch.zeros((rows, width), device=runner.device, dtype=draft_dtype)
++                    gather[(1,)](sampled, draft, previous, cu, output, rows,
++                                 SAMPLE_STRIDE=sampled.stride(0), DRAFT_ROW=draft.stride(0),
++                                 DRAFT_COL=draft.stride(1), ROWS=rows,
++                                 COLS=triton.next_power_of_2(width + 1), num_warps=4)
++                    variants += 1
++        rows *= 2
++    torch.npu.synchronize()
++    return variants
+--- a/hust_prefill_microflow/school028/host-contract.json
++++ b/hust_prefill_microflow/school028/host-contract.json
+@@ -81,2 +81,2 @@
+-      "models/qwen35/count_policy.py": "c0d446896048032a91d865e1ce4ac7c14399e57ffd5096926f293239fcbda6c2",
+-      "models/qwen35/decode_kv.py": "25922d6f056d58435dba8b80ca08fec173dcc68ee4645de64ba77eb4179ccb19",
++      "models/qwen35/count_policy.py": "bb3348b4496d41784a6304df9c4acdfd5171ef2f666c30f9c9a50a33d85f263f",
++      "models/qwen35/decode_kv.py": "8208ebfa4aec743c890961b66d63c3a397b7afa519d484cff95919a1e78a95f7",
+@@ -93 +93 @@
+-      "models/qwen35/input_reuse.py": "3d7a132e9e519be27f4770e168a6a4e357d15aa1bbc44e604f64c0894a0eff1e",
++      "models/qwen35/input_reuse.py": "04488763fbbdb8195f9e5e180f5a87fc1562faea7e2275928aaf9150cdba7788",

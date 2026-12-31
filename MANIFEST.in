@@ -10,6 +10,7 @@ recursive-include configs *.json *.toml
 recursive-include docs *.md
 recursive-include examples/qwen35_three_datasets *.py *.md
 recursive-include examples/issue18_frozen56 *.py *.md
+recursive-include examples/r11 *.py *.md *.patch
 recursive-include profiles *.json
 recursive-include scripts *.py *.sh
 recursive-include tests *.py
