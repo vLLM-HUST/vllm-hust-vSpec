@@ -1,0 +1,131 @@
+{
+  "measured_version": "0.15.3.post1",
+  "commit": "c850fe86b1c28e3b0e764e5b6e7fe23d82387f41",
+  "wheel_sha256": "1a8446479da9fdc81b3476ea8e58f9d1c32426d93d0efbfead1ccf846adc0339",
+  "scope": "Single sequential installation smoke, shared service. No paired baseline.",
+  "date_utc": "2026-12-31",
+  "server_start_log_seconds": 1324,
+  "server_start_log_utc": "2026-12-31T03:27:57+00:00",
+  "environment": {
+    "release": "full-answer-b1-20261126-r11",
+    "runtime_files_verified": 9256,
+    "model": "Qwen3.5-35B-A3B",
+    "npu": "2 x Ascend 910B2",
+    "tp": 2,
+    "precision": "BF16",
+    "dependencies": {
+      "vllm": "0.28.1.post1.dev143+gf18cf803c.empty",
+      "vllm-ascend": "0.25.1rc2.dev125+hust.20260903.4.g74f0c0a27",
+      "torch": "2.13.0+cpu",
+      "torch-npu": "2.13.0rc1",
+      "transformers": "5.14.1"
+    },
+    "system_site_packages": true,
+    "cached_install_packages": true,
+    "shared_model_weights": true
+  },
+  "adaptive": {
+    "initial_gamma": 6,
+    "candidate_gammas": [
+      2,
+      4,
+      6,
+      8
+    ],
+    "selection_counts": {
+      "2": 103,
+      "4": 4260,
+      "6": 3178,
+      "8": 1241
+    },
+    "gamma_switches": 61
+  },
+  "checks": {
+    "rank_major_pairs_per_rank": 49,
+    "parity": true,
+    "expert_layout_bitwise": true,
+    "edge_gmm_exact": true,
+    "fused_vote_loaded_per_rank": true
+  },
+  "runs": [
+    {
+      "dataset": "MMLU-Pro",
+      "client_sha256": "d8fe6f758baabd848419142576721e1a4bd08a1d68a5905feaaa7d874026361f",
+      "receipt_sha256": "53341c41c14994fe50288bad24ad4f30ec928a349a6d5f625f93c0dc3a262d33",
+      "n": 36,
+      "successful": 36,
+      "failed": 0,
+      "tokens": 118958,
+      "wall_s": 92.861685309,
+      "tps": 1281.0234878266936,
+      "length_stops": 3,
+      "score": {
+        "correct": 26,
+        "total": 36
+      },
+      "ttft_p95_ms": 3773.376777249999,
+      "tpot_p95_ms": 19.22084820759411,
+      "gamma_switches": 13,
+      "selection_counts": {
+        "2": 20,
+        "4": 1560,
+        "6": 474,
+        "8": 0
+      }
+    },
+    {
+      "dataset": "FrontierScience",
+      "client_sha256": "3591b69c8aea010282284775c13810b4b602505e73d43789caf148b68ca00f1c",
+      "receipt_sha256": "5c7e3b4864eacb467005abea3ed8254107020f99b934ddd6025509d6fe4e1d90",
+      "n": 17,
+      "successful": 17,
+      "failed": 0,
+      "tokens": 141687,
+      "wall_s": 140.61042955191806,
+      "tps": 1007.6564053712988,
+      "length_stops": 5,
+      "score": null,
+      "ttft_p95_ms": 997.9731152765453,
+      "tpot_p95_ms": 11.641136309469921,
+      "gamma_switches": 26,
+      "selection_counts": {
+        "2": 83,
+        "4": 2625,
+        "6": 274,
+        "8": 588
+      }
+    },
+    {
+      "dataset": "HLE-Verified",
+      "client_sha256": "3591b69c8aea010282284775c13810b4b602505e73d43789caf148b68ca00f1c",
+      "receipt_sha256": "2640bf81c122daeadc7ada5099e86261eb809518695d795ffe72c12c22a11753",
+      "n": 16,
+      "successful": 16,
+      "failed": 0,
+      "tokens": 155813,
+      "wall_s": 146.47772647300735,
+      "tps": 1063.7316932189888,
+      "length_stops": 9,
+      "score": null,
+      "ttft_p95_ms": 928.2644058112055,
+      "tpot_p95_ms": 16.88169283218356,
+      "gamma_switches": 22,
+      "selection_counts": {
+        "2": 0,
+        "4": 75,
+        "6": 2430,
+        "8": 653
+      }
+    }
+  ],
+  "client_commit": "a75d6823e200f8a91d0e0093d01ce96b4d7966f4",
+  "aot_save_warnings": 4,
+  "shutdown": {
+    "running_before_stop": 0,
+    "waiting_before_stop": 0,
+    "workers_killed_by_executor_after_grace_period": 2,
+    "api_log_error": "EngineDeadError after MPClient shutdown",
+    "launcher_exit_code": 0,
+    "npu_processes_after_stop": 0
+  }
+}

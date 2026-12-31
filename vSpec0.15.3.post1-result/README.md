@@ -2,6 +2,23 @@
 
 本目录汇总 MMLU-Pro、FrontierScience 和 HLE-Verified 的配对数据及安装验证。各项结果按实际运行的安装包区分。
 
+## post1 安装短测
+
+2026 年 12 月 31 日在双 Ascend 910B2 上使用 Qwen3.5-35B-A3B、TP2 和 BF16 运行。新建 Python 3.12 虚拟环境，从本地安装包重新安装 r11 和 [vSpec 0.15.3.post1](https://github.com/vLLM-HUST/vllm-hust-vSpec/commit/c850fe86b1c28e3b0e764e5b6e7fe23d82387f41)，复用系统包、CANN、驱动及模型权重。三个数据集按表中顺序共用一次服务启动，逐组执行。
+
+| 数据集 | 成功 / 计划 | 输出 token/s | TTFT P95（ms） | TPOT P95（ms） | 触及输出上限 | 步数切换次数 | 评分 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MMLU-Pro | 36/36 | 1281.02 | 3773.38 | 19.22 | 3 | 13 | 26/36 |
+| FrontierScience | 17/17 | 1007.66 | 997.97 | 11.64 | 5 | 26 | 未评分 |
+| HLE-Verified | 16/16 | 1063.73 | 928.26 | 16.88 | 9 | 22 | 未评分 |
+
+- 从启动命令到服务启动日志为 22 分 04 秒。使用新编译缓存目录，日志出现 4 次 AOT 编译缓存保存警告。未验证持久化缓存的复用效果。
+- 69 个请求均已完成，服务停止前运行和等待请求均为零。退出时两个工作进程超出等待时间，执行器强制结束了它们，API 日志出现 `EngineDeadError`。启动器退出码为零，双卡均已释放。
+- 双卡分别通过 49 组一致性检查，确认融合选词算子已加载，目标和草稿模型的专家权重布局均通过校验。控制器从 6 步开始，候选为 2、4、6、8 步。表内切换次数按各组结束时的累计值作差。
+- 本次短测用于检查安装、生成及切换。未单独重跑原生基线，FS 和 HLE 未进行离线评分。与下方配对长测的题量、并发和服务状态不同，不能用来推算版本加速比。
+- [短测收据摘要](post1-smoke.json)包含每组耗时、输出量、各档选择次数及收据哈希。[复现步骤和单组客户端](https://github.com/vLLM-HUST/vllm-hust-vSpec/tree/a75d6823e200f8a91d0e0093d01ce96b4d7966f4/examples/r11)中提供具体命令。
+- 后续的 [Qwen2 EAGLE 兼容修复](https://github.com/vLLM-HUST/vllm-hust-vSpec/commit/62563c751378be5bb41248fd85fd1c9f544c0e29) 经另一个新环境安装和启动预检验证。该改动不涉及 Qwen3.5 MTP，本表使用修复前的固定提交。
+
 ## 配对长测
 
 以下数据来自[原始测试提交](https://github.com/vLLM-HUST/vllm-hust-vSpec/commit/0d595aa8425cb4b1d31ebc2762fee3f1d574ad65)，安装包版本、SHA-256 和各轮收据摘要见 [results.json](results.json)。与 [post1 安装验证提交](https://github.com/vLLM-HUST/vllm-hust-vSpec/commit/c850fe86b1c28e3b0e764e5b6e7fe23d82387f41) 对照，插件目录下的 299 个文件仅版本号和扩展清单不同。长测没有在改版后的 wheel 上重跑。
@@ -31,4 +48,4 @@
 
 [results.json](results.json) 包含运行版本、测试参数、20 组长测和 13 组短测的吞吐、延迟、评分及收据哈希。短测不计入长测汇总，FrontierScience 与 HLE 短测未评分。MMLU-Pro 于 2026-12-24 运行，另外两项于 2026-12-29 重新安装相同 wheel 后运行。复用系统包、驱动及模型权重，后续服务复用本轮 Triton 缓存，未验证从空白容器联网安装和完全冷启动。
 
-在本目录执行 `python3 verify_summary.py` 可离线校验 JSON 文件摘要、题数、评分分母并复算吞吐及倍率。该命令无需 NPU。原始收据哈希用于持有原件时比对，文件中不含题干、图像、请求或回答正文。
+在本目录执行 `sha256sum -c SHA256SUMS` 可核对文件。执行 `python3 verify_summary.py` 可离线校验 JSON 文件摘要、题数、评分分母并复算吞吐及倍率。该命令无需 NPU。原始收据哈希用于持有原件时比对，文件中不含题干、图像、请求或回答正文。
